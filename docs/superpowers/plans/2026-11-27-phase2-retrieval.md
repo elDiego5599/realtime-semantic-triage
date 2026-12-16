@@ -220,9 +220,11 @@ python -m semtriage.ablation --events PATH --embeddings PATH [--configs dense,bm
 - [ ] **Step 3: Implement.** Dense query vectors are the query's own row of the cache. Encode sparse query vectors with the same encoder over the same texts.
 - [ ] **Step 4: Run** `uv run --group retrieval pytest` and ruff. Expected: clean.
 - [ ] **Step 5: Commit** "Add retrieval ablation CLI".
-- [ ] **Step 6 (coordinator):** run the ablation on `data/dataset/bge-m3-truncate.npz` and `bge-m3.npz`. Record the time, the RSS and the table in MASTER_PLAN, and save the output under `data/dataset/ablation-*.txt`.
+- [ ] **Step 6 (coordinator):** run the ablation on `data/dataset/bge-m3-truncate.npz` and
+  `bge-m3.npz`. Record the time, the RSS and the table in the README, and save the output under
+  `data/dataset/ablation-*.txt`.
 
-## Later (tower tasks, separate plans)
+## Later (GPU tasks, separate plans)
 
 - The bge-m3 sparse cache and a `bge-m3-sparse` config.
 - `semtriage.rerank`: bge-reranker-v2-m3 over the hybrid top 50, written as saved runs that `ablation --load-runs` scores.

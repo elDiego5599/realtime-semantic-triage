@@ -28,7 +28,8 @@ ablation table for the README.
 
 ## Task definition
 
-- Corpus: every event in `events.jsonl`.
+- Corpus: the N single-CVE events in `events.jsonl` kept by
+  `semtriage.baseline.labeled_events` (no multi-CVE advisories).
 - Queries: every event in the test split of `semtriage.holdout` (CVEs ordered by earliest
   published, latest 30 percent). Same split, so phase 1 and phase 2 numbers describe the same
   period.
@@ -54,12 +55,12 @@ ablation table for the README.
    `cwe_ids`. Same client code as a Qdrant server later. Chosen.
 2. Pure numpy and a hand-written BM25. Fastest to test, but it is not the stack the project
    wants to show and fusion and filters would be reimplemented.
-3. Qdrant server in Docker on the Mac. Same code as 1 with an extra moving part; local mode is
-   enough for 47k points.
+3. Qdrant server via `--qdrant-url`. Same code as 1; this is the path for the full data,
+   while local mode stays for small and test runs.
 
 Sparse vectors: BM25 through fastembed (`Qdrant/bm25`, collection sparse vector with
 `Modifier.IDF`) runs on the Mac now. bge-m3 lexical weights need the GPU, so they become a
-tower run that writes a sparse cache; the CLI gains that row when the cache exists.
+GPU run that writes a sparse cache; the CLI gains that row when the cache exists.
 
 ## Pieces
 
@@ -74,9 +75,9 @@ tower run that writes a sparse cache; the CLI gains that row when the cache exis
    top 100, with the date filter and optional CWE filter (any shared CWE; queries without CWE
    are not filtered).
 5. `semtriage.rerank`: bge-reranker-v2-m3 (FlagEmbedding `FlagReranker`, fp16) over the hybrid
-   top 50; tower only, writes the reranked runs to a file the Mac CLI can score.
+   top 50; GPU only, writes the reranked runs to a file the Mac CLI can score.
 6. `semtriage.ablation` CLI: runs configurations, scores them with `evaluate` at k 1, 5, 10,
-   prints a markdown table, and can save and load runs as JSON so tower and Mac rows join.
+   prints a markdown table, and can save and load runs as JSON so GPU and Mac rows join.
 
 ## Constraints
 

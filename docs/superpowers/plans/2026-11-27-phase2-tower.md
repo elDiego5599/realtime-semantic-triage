@@ -1,14 +1,14 @@
-# Phase 2 Retrieval, Tower Slice, Implementation Plan
+# Phase 2 Retrieval, GPU Slice, Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add the bge-m3 sparse rows and the bge-reranker-v2-m3 row to the retrieval ablation table.
 
 **Architecture:**
-- A tower CLI writes a bge-m3 lexical-weight cache that is aligned with an existing dense cache.
+- A GPU CLI writes a bge-m3 lexical-weight cache that is aligned with an existing dense cache.
 - The index gains an optional second sparse vector `m3`, and retrieve gains two configs that use it.
 - A rerank CLI reorders the hybrid top 50 of saved runs with bge-reranker-v2-m3 and writes new runs.
-- The ablation loads saved runs as extra rows, so tower and Mac rows land in one table.
+- The ablation loads saved runs as extra rows, so GPU and Mac rows land in one table.
 
 **Tech Stack:** Python 3.12, numpy, FlagEmbedding (`BGEM3FlagModel`, `FlagReranker`, in the `embed` group), qdrant-client, pytest, ruff, uv.
 
@@ -37,7 +37,10 @@
 
 1. **A sparse cache built from other texts than the dense cache.** It is refused with ValueError, and the CLI exits 2 (Task 1 test `test_read_sparse_rejects_other_texts`; Task 2 test `test_cli_rejects_stale_sparse_cache`).
 2. **An empty lexical-weight dict.** A very short text can come out empty. It is stored as an empty row, and m3 queries with no indices behave like `bm25` with no indices (Task 1 test `test_empty_weights_roundtrip`).
-3. **Saved runs whose query ids are not the test split.** Ids outside the split are rejected with exit 2, and missing ids are counted as skipped by `evaluate` (Task 4 test `test_load_runs_rejects_unknown_query`).
+3. **Saved runs with bad ids.** Query ids outside the split, and unknown, self, or future doc
+   ids, are rejected with exit 2, while judged queries missing from the runs are scored as an
+   empty ranking (0) by `evaluate` (Task 4 tests `test_load_runs_rejects_unknown_query` and
+   `test_load_runs_rejects_bad_doc_ids`).
 4. **A run shorter than the rerank depth.** Every id is still reranked, and none is dropped or duplicated (Task 3 test `test_rerank_short_run_keeps_all_ids`).
 5. **A token id key from FlagEmbedding is a string.** It is converted to int and sorted, and duplicate ids cannot occur (Task 1 test `test_lexical_weights_to_sparse_sorted_ints`).
 
@@ -173,13 +176,14 @@
 - [ ] **Step 4: Run** the full suite and ruff. Expected: clean.
 - [ ] **Step 5: Commit** "Score saved runs in the ablation".
 
-### Task 5 (tower run, coordinator and Diego)
+### Task 5 (GPU run, coordinator)
 
-Run on the tower, with Qdrant on localhost:
+Run on the GPU machine, with Qdrant on localhost:
 
 - [ ] `python -m semtriage.sparse_cache --events data/dataset/events.jsonl --embeddings data/dataset/bge-m3-truncate.npz --out data/dataset/bge-m3-sparse-truncate.npz --fp16`
 - [ ] Ablation over truncate with `--qdrant-url`, `--sparse-cache` and all six configs, using `--save-runs data/dataset/ablation-runs-truncate.json`.
 - [ ] `python -m semtriage.rerank ... --runs data/dataset/ablation-runs-truncate.json --config hybrid --out data/dataset/rerank-runs-truncate.json`. If m3-hybrid beats hybrid, rerank m3-hybrid as well.
 - [ ] Ablation `--configs "" --load-runs` with both run files, to get the final table.
-- [ ] Record the time, max RSS, peak VRAM and the table in MASTER_PLAN, and bring back `data/dataset/ablation-*`, `rerank-*` and the sparse cache.
+- [ ] Record the time, max RSS, peak VRAM and the table in the README, and copy
+  `data/dataset/ablation-*`, `rerank-*` and the sparse cache back.
 - [ ] Repeat the dense-only ablation with `full` for its extra row.
