@@ -232,6 +232,77 @@ def test_nvd_products_from_nested_children(nvd_item):
     assert normalize_nvd(nvd_item).products == ("client", "server")
 
 
+def test_cpe_products_skips_non_vulnerable_matches(nvd_item):
+    nvd_item["cve"]["configurations"] = [
+        {
+            "nodes": [
+                {
+                    "operator": "AND",
+                    "cpeMatch": [
+                        {
+                            "vulnerable": True,
+                            "criteria": "cpe:2.3:a:waline:waline:*:*:*:*:*:node.js:*:*",
+                        },
+                        {
+                            "vulnerable": False,
+                            "criteria": "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*",
+                        },
+                    ],
+                }
+            ]
+        }
+    ]
+    assert normalize_nvd(nvd_item).products == ("waline",)
+
+
+def test_cpe_products_includes_matches_without_vulnerable_key():
+    conf = [
+        {
+            "nodes": [
+                {
+                    "cpeMatch": [
+                        {"criteria": "cpe:2.3:a:apache:log4j:2.1:*:*:*:*:*:*:*"},
+                    ]
+                }
+            ]
+        }
+    ]
+    assert product_keys_from_cpes(conf) == ("log4j",)
+
+
+def test_cpe_products_skips_negated_node_and_children():
+    conf = [
+        {
+            "nodes": [
+                {
+                    "negate": True,
+                    "cpeMatch": [{"criteria": "cpe:2.3:a:acme:negated:*:*:*:*:*:*:*:*"}],
+                    "children": [
+                        {"cpeMatch": [{"criteria": "cpe:2.3:a:acme:child:*:*:*:*:*:*:*:*"}]}
+                    ],
+                },
+                {
+                    "cpeMatch": [{"criteria": "cpe:2.3:a:acme:kept:*:*:*:*:*:*:*:*"}],
+                },
+            ]
+        }
+    ]
+    assert product_keys_from_cpes(conf) == ("kept",)
+
+
+def test_cpe_products_skips_negated_configuration():
+    conf = [
+        {
+            "negate": True,
+            "nodes": [{"cpeMatch": [{"criteria": "cpe:2.3:a:acme:negated:*:*:*:*:*:*:*:*"}]}],
+        },
+        {
+            "nodes": [{"cpeMatch": [{"criteria": "cpe:2.3:a:acme:kept:*:*:*:*:*:*:*:*"}]}],
+        },
+    ]
+    assert product_keys_from_cpes(conf) == ("kept",)
+
+
 def test_nvd_products_without_configurations(nvd_item):
     assert normalize_nvd(nvd_item).products == ()
     nvd_item["cve"]["configurations"] = []

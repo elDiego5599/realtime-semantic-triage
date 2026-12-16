@@ -45,7 +45,11 @@ def _cpe_product(criteria: str) -> str | None:
 
 def _cpe_products(nodes: list[dict]) -> Iterable[str]:
     for node in nodes:
+        if node.get("negate") is True:
+            continue
         for match in node.get("cpeMatch") or []:
+            if match.get("vulnerable") is False:
+                continue
             product = _cpe_product(match.get("criteria") or "")
             if product is not None:
                 yield product
@@ -56,6 +60,8 @@ def product_keys_from_cpes(configurations: list[dict]) -> tuple[str, ...]:
     """Return sorted, unique, lowercased product keys from CPE configurations."""
     products = []
     for configuration in configurations or []:
+        if configuration.get("negate") is True:
+            continue
         products.extend(_cpe_products(configuration.get("nodes") or []))
     return _sorted_unique(products)
 
