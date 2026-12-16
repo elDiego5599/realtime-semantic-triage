@@ -8,9 +8,15 @@ pytest.importorskip("qdrant_client")
 
 from qdrant_client import QdrantClient  # noqa: E402
 
-from semtriage.index import build_index  # noqa: E402
+from semtriage.index import (  # noqa: E402
+    META_POINT_ID,
+    IndexMeta,
+    build_index,
+    event_point_id,
+    upsert_events,
+)
 from semtriage.models import Event, Source  # noqa: E402
-from semtriage.retrieve import CONFIGS, retrieve  # noqa: E402
+from semtriage.retrieve import CONFIGS, Hit, retrieve, retrieve_hits  # noqa: E402
 
 
 def make_event(
@@ -306,3 +312,86 @@ def test_m3_sparse_and_hybrid_use_m3_field(
     hybrid = retrieve(client, events[0], dense[0], ([2], [1.0]), "m3-hybrid", limit=10)
     assert bm25 == ["nvd:sparse"]
     assert hybrid == ["nvd:dense", "nvd:sparse"]
+
+
+def test_retrieve_hits_with_text_and_uuid5_self_exclusion_skips_sentinel() -> None:
+    client = QdrantClient(":memory:")
+    meta = IndexMeta(embedder="hashing-2", dense_dim=2, text_mode="truncate:1000")
+    events = [
+        make_event("nvd:self", 3, cwe_ids=("CWE-79",)),
+        make_event("nvd:earlier", 2, cwe_ids=("CWE-79",)),
+        make_event("nvd:future", 4, cwe_ids=("CWE-79",)),
+    ]
+    dense = np.array([[1.0, 0.0], [0.9, 0.1], [0.95, 0.05]], dtype=np.float32)
+    upsert_events(client, events, dense, ["gamma", "beta text", "future"], fake_sparse, meta=meta)
+
+    hits = retrieve_hits(
+        client,
+        events[0],
+        dense[0],
+        ([1], [1.0]),
+        "hybrid",
+        limit=10,
+        point_id=event_point_id(events[0].event_id),
+        with_text=True,
+    )
+    assert [hit.event_id for hit in hits] == ["nvd:earlier"]
+    assert META_POINT_ID not in [hit.event_id for hit in hits]
+    assert hits[0].text == "beta text"
+    assert isinstance(hits[0].score, float)
+
+    without_text = retrieve_hits(
+        client,
+        events[0],
+        dense[0],
+        ([1], [1.0]),
+        "hybrid",
+        limit=10,
+        point_id=event_point_id(events[0].event_id),
+        with_text=False,
+    )
+    assert without_text == [Hit(event_id="nvd:earlier", score=hits[0].score, text=None)]
+
+
+def test_retrieve_decouples_prefetch_limit_from_final_limit() -> None:
+    calls: list[dict[str, object]] = []
+
+    class FakePoint:
+        def __init__(self, event_id: str, score: float, text: str) -> None:
+            self.payload = {"event_id": event_id, "text": text}
+            self.score = score
+
+    class FakeResult:
+        points = [FakePoint("nvd:one", 0.5, "doc one")]
+
+    class FakeClient:
+        def query_points(self, collection: str, **kwargs: object) -> FakeResult:
+            calls.append({"collection": collection, **kwargs})
+            return FakeResult()
+
+    query = make_event("nvd:q", 3)
+    dense = np.array([1.0, 0.0], dtype=np.float32)
+    hits = retrieve_hits(
+        FakeClient(),
+        query,
+        dense,
+        ([1], [1.0]),
+        "hybrid",
+        limit=5,
+        prefetch_limit=100,
+        with_text=True,
+    )
+    assert len(hits) == 1
+    assert calls[0]["limit"] == 5
+    prefetch = calls[0]["prefetch"]
+    assert len(prefetch) == 2
+    assert all(item.limit == 100 for item in prefetch)
+    assert set(calls[0]["with_payload"]) == {"event_id", "text"}
+
+
+def test_retrieve_rejects_non_positive_prefetch_limit(
+    retrieval_setup: tuple[QdrantClient, list[Event], np.ndarray],
+) -> None:
+    client, events, dense = retrieval_setup
+    with pytest.raises(ValueError):
+        retrieve(client, events[0], dense[0], ([1], [1.0]), "hybrid", limit=5, prefetch_limit=0)

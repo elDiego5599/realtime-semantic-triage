@@ -1,3 +1,4 @@
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -8,7 +9,16 @@ pytest.importorskip("qdrant_client")
 
 from qdrant_client import QdrantClient  # noqa: E402
 
-from semtriage.index import build_index, published_us  # noqa: E402
+from semtriage.index import (  # noqa: E402
+    META_POINT_ID,
+    IndexMeta,
+    build_index,
+    ensure_collection,
+    event_point_id,
+    published_us,
+    read_collection_meta,
+    upsert_events,
+)
 from semtriage.models import Event, Source  # noqa: E402
 
 
@@ -147,4 +157,122 @@ def test_index_rejects_m3_length_mismatch() -> None:
             ["a b", "b c", "d"],
             fake_sparse,
             m3=[([1], [0.25])],
+        )
+
+
+def test_event_point_id_is_deterministic_uuid5() -> None:
+    first = event_point_id("nvd:CVE-2026-0001")
+    second = event_point_id("nvd:CVE-2026-0001")
+    other = event_point_id("ghsa:GHSA-aaaa-bbbb-cccc")
+    assert first == second
+    assert first != other
+    assert uuid.UUID(first).version == 5
+    assert str(uuid.UUID(first)) == first
+
+
+def test_ensure_collection_creates_meta_sentinel_and_is_idempotent() -> None:
+    client = QdrantClient(":memory:")
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    ensure_collection(client, meta)
+
+    loaded = read_collection_meta(client)
+    assert loaded == meta
+
+    sentinel = client.retrieve("events", ids=[META_POINT_ID])[0]
+    assert "published" not in sentinel.payload
+
+    events = make_events()[:1]
+    upsert_events(client, events, make_dense(1), ["alpha"], fake_sparse, meta=meta)
+    ensure_collection(client, meta)
+    assert client.count("events", exact=True).count == 2  # 1 event + 1 sentinel
+
+
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        IndexMeta(embedder="BAAI/bge-m3", dense_dim=4, text_mode="truncate:1000"),
+        IndexMeta(embedder="hashing-4", dense_dim=8, text_mode="truncate:1000"),
+        IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="full"),
+        IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000", include_m3=True),
+    ],
+)
+def test_ensure_collection_rejects_mismatched_meta(bad_meta: IndexMeta) -> None:
+    client = QdrantClient(":memory:")
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    ensure_collection(client, meta)
+    with pytest.raises(ValueError):
+        ensure_collection(client, bad_meta)
+
+
+def test_ensure_collection_rejects_legacy_collection_without_sentinel() -> None:
+    client = QdrantClient(":memory:")
+    events = make_events()[:1]
+    build_index(client, events, make_dense(1), ["a"], fake_sparse)
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    with pytest.raises(ValueError):
+        read_collection_meta(client)
+    with pytest.raises(ValueError):
+        ensure_collection(client, meta)
+
+
+def test_upsert_events_is_incremental_and_idempotent() -> None:
+    client = QdrantClient(":memory:")
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    events = make_events()
+    dense = make_dense(len(events))
+
+    first_ids = upsert_events(
+        client,
+        events[:2],
+        dense[:2],
+        ["first text", "second text"],
+        fake_sparse,
+        meta=meta,
+    )
+    assert first_ids == [event_point_id(events[0].event_id), event_point_id(events[1].event_id)]
+    assert client.count("events", exact=True).count == 3  # 2 events + 1 sentinel
+
+    upsert_events(
+        client,
+        [events[1], events[2]],
+        dense[1:],
+        ["updated second", "third text"],
+        fake_sparse,
+        meta=meta,
+    )
+    assert client.count("events", exact=True).count == 4  # 3 events + 1 sentinel
+
+    point = client.retrieve("events", ids=[event_point_id(events[1].event_id)])[0]
+    assert point.payload == {
+        "event_id": "ghsa:two",
+        "source": "ghsa",
+        "published": published_us(events[1].published),
+        "cwe_ids": ["CWE-89", "CWE-79"],
+        "text": "updated second",
+    }
+
+
+def test_upsert_events_handles_empty_and_validates_inputs() -> None:
+    client = QdrantClient(":memory:")
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    empty_ids = upsert_events(
+        client, [], np.zeros((0, 4), dtype=np.float32), [], fake_sparse, meta=meta
+    )
+    assert empty_ids == []
+    assert client.count("events", exact=True).count == 1  # sentinel only
+
+    events = make_events()[:1]
+    with pytest.raises(ValueError):
+        upsert_events(client, events, make_dense(1, dim=8), ["a"], fake_sparse, meta=meta)
+    with pytest.raises(ValueError):
+        upsert_events(client, events, make_dense(1), ["a", "b"], fake_sparse, meta=meta)
+    with pytest.raises(ValueError):
+        upsert_events(
+            client,
+            events,
+            make_dense(1),
+            ["a"],
+            fake_sparse,
+            meta=meta,
+            m3=[([1], [1.0])],
         )
