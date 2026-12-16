@@ -10,7 +10,7 @@ from qdrant_client import QdrantClient  # noqa: E402
 from semtriage.embed import HashingEmbedder  # noqa: E402
 from semtriage.index import IndexMeta, ensure_collection, event_point_id, upsert_events  # noqa: E402
 from semtriage.models import Event, Source  # noqa: E402
-from semtriage.serve import TriageResult, query_event  # noqa: E402
+from semtriage.serve import StageTimings, TriageResult, query_event  # noqa: E402
 from semtriage.text_mode import build_text  # noqa: E402
 
 
@@ -248,3 +248,54 @@ def test_query_event_validates_arguments() -> None:
         query_event(client, doc, embedder, fake_sparse, rerank_depth=-1)
     with pytest.raises(ValueError):
         query_event(client, doc, embedder, fake_sparse, config="invalid")
+
+
+def test_query_event_records_stage_timings() -> None:
+    import math
+
+    t0 = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+    doc = make_event(Source.NVD, "CVE-2026-1001", t0 - timedelta(days=1), text="alpha parser bug")
+    query = make_event(Source.GHSA, "GHSA-1111-2222-3333", t0, text="alpha parser bug")
+    embedder = HashingEmbedder(dim=16)
+    client = seed_index([doc], embedder)
+
+    no_rerank = query_event(client, query, embedder, fake_sparse, upsert=False)
+    assert isinstance(no_rerank.timings, StageTimings)
+    t_plain = no_rerank.timings
+    values_plain = (
+        t_plain.encode_ms,
+        t_plain.retrieve_ms,
+        t_plain.rerank_ms,
+        t_plain.upsert_ms,
+        t_plain.total_ms,
+    )
+    assert all(math.isfinite(val) and val >= 0.0 for val in values_plain)
+    assert t_plain.rerank_ms == 0.0
+    assert t_plain.upsert_ms == 0.0
+    assert t_plain.total_ms >= (
+        t_plain.encode_ms + t_plain.retrieve_ms + t_plain.rerank_ms + t_plain.upsert_ms
+    )
+
+    rerank_upsert = query_event(
+        client,
+        query,
+        embedder,
+        fake_sparse,
+        reranker=lambda pairs: [1.0 for _ in pairs],
+        upsert=True,
+    )
+    assert isinstance(rerank_upsert.timings, StageTimings)
+    t_full = rerank_upsert.timings
+    values_full = (
+        t_full.encode_ms,
+        t_full.retrieve_ms,
+        t_full.rerank_ms,
+        t_full.upsert_ms,
+        t_full.total_ms,
+    )
+    assert all(math.isfinite(val) and val >= 0.0 for val in values_full)
+    assert t_full.rerank_ms >= 0.0
+    assert t_full.upsert_ms >= 0.0
+    assert t_full.total_ms >= (
+        t_full.encode_ms + t_full.retrieve_ms + t_full.rerank_ms + t_full.upsert_ms
+    )
