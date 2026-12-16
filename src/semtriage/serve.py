@@ -1,6 +1,7 @@
 """Online single-event triage against the local advisory index."""
 
 import math
+import time
 from dataclasses import dataclass
 
 from qdrant_client import QdrantClient
@@ -26,6 +27,21 @@ from semtriage.text_mode import build_text, parse_text_mode_label
 
 
 @dataclass(frozen=True, slots=True)
+class StageTimings:
+    """Per-stage monotonic timings for one triage call, in milliseconds.
+
+    `total_ms` covers the full call after argument validation, including
+    collection metadata verification and all four execution stages.
+    """
+
+    encode_ms: float
+    retrieve_ms: float
+    rerank_ms: float
+    upsert_ms: float
+    total_ms: float
+
+
+@dataclass(frozen=True, slots=True)
 class TriageResult:
     """Outcome of triaging one event against the index."""
 
@@ -33,6 +49,7 @@ class TriageResult:
     hits: tuple[Hit, ...]
     reranked: bool
     upserted: bool
+    timings: StageTimings | None = None
 
 
 def _encode_one(sparse: SparseEncoder, text: str) -> Sparse:
@@ -69,6 +86,7 @@ def query_event(
     if config not in CONFIGS:
         raise ValueError(f"unknown retrieval config: {config}")
 
+    t_total = time.perf_counter_ns()
     meta = read_collection_meta(client, collection=collection)
     if embedder.name != meta.embedder or embedder.dim != meta.dense_dim:
         raise ValueError(
@@ -86,6 +104,7 @@ def query_event(
         if not meta.include_m3 and m3_vector is not None:
             raise ValueError("m3_vector provided but the index has no m3 field")
 
+    t_encode = time.perf_counter_ns()
     text_mode, max_chars = parse_text_mode_label(meta.text_mode)
     query_text = build_text(event, text_mode, max_chars=max_chars)
     dense_vector = embedder.embed([query_text])[0]
@@ -94,7 +113,9 @@ def query_event(
     if upsert or SPARSE_FIELDS.get(config) == "bm25":
         bm25_vector = _encode_one(sparse, query_text)
     query_sparse = m3_vector if config in M3_CONFIGS else bm25_vector or ([], [])
+    encode_ms = (time.perf_counter_ns() - t_encode) / 1_000_000
 
+    t_retrieve = time.perf_counter_ns()
     fetch_limit = max(limit, rerank_depth) if reranker is not None and rerank_depth > 0 else limit
     hits = retrieve_hits(
         client,
@@ -108,10 +129,13 @@ def query_event(
         point_id=event_point_id(event.event_id),
         with_text=True,
     )
+    retrieve_ms = (time.perf_counter_ns() - t_retrieve) / 1_000_000
 
     final_hits = hits[:limit]
     reranked = False
+    rerank_ms = 0.0
     if reranker is not None and rerank_depth > 0 and hits:
+        t_rerank = time.perf_counter_ns()
         top = hits[:rerank_depth]
         pairs: list[tuple[str, str]] = []
         for hit in top:
@@ -130,8 +154,11 @@ def query_event(
         ] + hits[len(top) :]
         final_hits = final_hits[:limit]
         reranked = True
+        rerank_ms = (time.perf_counter_ns() - t_rerank) / 1_000_000
 
+    upsert_ms = 0.0
     if upsert:
+        t_upsert = time.perf_counter_ns()
         assert bm25_vector is not None
         upsert_events(
             client,
@@ -144,10 +171,19 @@ def query_event(
             m3=[m3_vector] if m3_vector is not None else None,
             wait=wait,
         )
+        upsert_ms = (time.perf_counter_ns() - t_upsert) / 1_000_000
 
+    total_ms = (time.perf_counter_ns() - t_total) / 1_000_000
     return TriageResult(
         event_id=event.event_id,
         hits=tuple(final_hits),
         reranked=reranked,
         upserted=upsert,
+        timings=StageTimings(
+            encode_ms=encode_ms,
+            retrieve_ms=retrieve_ms,
+            rerank_ms=rerank_ms,
+            upsert_ms=upsert_ms,
+            total_ms=total_ms,
+        ),
     )
