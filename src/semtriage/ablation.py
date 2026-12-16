@@ -18,6 +18,7 @@ from semtriage.holdout import split_by_cve
 from semtriage.index import SparseEncoder, bm25_encoder, build_index
 from semtriage.models import Event
 from semtriage.qrels import build_qrels
+from semtriage.rerank import load_runs
 from semtriage.retrieval_metrics import RetrievalReport, evaluate
 from semtriage.retrieve import CONFIGS, M3_CONFIGS, SPARSE_FIELDS, retrieve
 from semtriage.sparse_cache import Sparse, read_sparse
@@ -25,27 +26,6 @@ from semtriage.text_mode import build_text, parse_text_mode_label
 
 SERVER_TIMEOUT = 300
 MAC_CONFIGS = tuple(config for config in CONFIGS if config not in M3_CONFIGS)
-
-
-def load_runs(path: Path) -> dict[str, dict[str, list[str]]]:
-    """Load and validate a saved ablation run JSON file."""
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"unable to read runs file {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError("runs JSON top level must be an object")
-    for config, runs in data.items():
-        if not isinstance(config, str):
-            raise ValueError("runs config names must be strings")
-        if not isinstance(runs, dict):
-            raise ValueError(f"runs for config {config!r} must be an object")
-        for query_id, ids in runs.items():
-            if not isinstance(query_id, str):
-                raise ValueError("run query ids must be strings")
-            if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
-                raise ValueError(f"run for query {query_id!r} in config {config!r} must be a list")
-    return data
 
 
 def _validate_configs(configs: Sequence[str]) -> tuple[str, ...]:
@@ -85,7 +65,7 @@ def collect_runs(
 
     query_texts = [texts[index] for index in query_indices]
     sparse_vectors: list[tuple[list[int], list[float]]] = []
-    if any(config in SPARSE_FIELDS and SPARSE_FIELDS[config] == "bm25" for config in requested):
+    if any(SPARSE_FIELDS.get(config) == "bm25" for config in requested):
         for start in range(0, len(query_texts), 1024):
             sparse_vectors.extend(sparse(query_texts[start : start + 1024]))
         if len(sparse_vectors) != len(queries):
@@ -97,7 +77,7 @@ def collect_runs(
         for offset, (index, query) in enumerate(zip(query_indices, queries, strict=True)):
             if config in M3_CONFIGS:
                 sparse_vector = m3[index]
-            elif config in SPARSE_FIELDS and SPARSE_FIELDS[config] == "bm25":
+            elif SPARSE_FIELDS.get(config) == "bm25":
                 sparse_vector = sparse_vectors[offset]
             else:
                 sparse_vector = ([], [])
@@ -108,6 +88,7 @@ def collect_runs(
                 sparse_vector,
                 config,
                 limit=100,
+                point_id=index,
             )
         runs[config] = query_runs
     return runs
@@ -117,47 +98,15 @@ def _safe_evaluate(
     runs: dict[str, list[str]],
     qrels: dict[str, set[str]] | dict[str, dict[str, float]],
 ) -> RetrievalReport:
-    try:
-        return evaluate(runs, qrels, ks=(1, 5, 10))
-    except ValueError as exc:
-        if str(exc) != "no query has a relevant id":
-            raise
-        names = ["recall@1", "recall@5", "recall@10", "mrr", "ndcg@1", "ndcg@5", "ndcg@10"]
-        means = MappingProxyType(dict.fromkeys(names, 0.0))
-        no_relevant = sum(1 for query_id in qrels if not qrels[query_id])
+    if not any(qrels[query_id] for query_id in qrels):
         skipped = sum(1 for query_id in runs if query_id not in qrels)
         return RetrievalReport(
-            means=means,
+            means=MappingProxyType({}),
             evaluated=0,
             skipped=skipped,
-            no_relevant=no_relevant,
+            no_relevant=len(qrels),
         )
-
-
-def run_ablation(
-    events: Sequence[Event],
-    dense: np.ndarray,
-    texts: Sequence[str],
-    sparse: SparseEncoder,
-    configs: Sequence[str],
-    *,
-    train_fraction: float = 0.7,
-    client=None,
-    m3: Sequence[Sparse] | None = None,
-) -> dict[str, dict[str, RetrievalReport]]:
-    """Collect rankings once and evaluate each config against CVE and graded qrels."""
-    runs = collect_runs(
-        events,
-        dense,
-        texts,
-        sparse,
-        configs,
-        train_fraction=train_fraction,
-        client=client,
-        m3=m3,
-    )
-    _, test_indices = split_by_cve(events, train_fraction)
-    return _reports_from_runs(events, runs, [events[index].event_id for index in test_indices])
+    return evaluate(runs, qrels, ks=(1, 5, 10))
 
 
 def _reports_from_runs(
@@ -190,6 +139,7 @@ def format_ablation(
     reports: dict[str, dict[str, RetrievalReport]],
     *,
     text_label: str,
+    n_corpus: int,
     n_queries: int,
 ) -> str:
     """Format ablation header and markdown table."""
@@ -197,6 +147,7 @@ def format_ablation(
     graded_report = next(iter(reports.values()))["graded"]
     lines = [
         f"Text: {text_label}",
+        f"Corpus: {n_corpus} single-CVE events",
         f"Queries: {n_queries}",
         f"No relevant (cve): {cve_report.no_relevant}",
         f"No relevant (graded): {graded_report.no_relevant}",
@@ -205,12 +156,16 @@ def format_ablation(
         "|---|---:|---:|---:|---:|---:|",
     ]
     for config, report in reports.items():
-        cve = report["cve"].means
-        graded = report["graded"].means
+        cve = report["cve"]
+        graded = report["graded"]
+
+        def cell(source: RetrievalReport, name: str) -> str:
+            return "n/a" if source.evaluated == 0 else f"{source.means[name]:.3f}"
+
         lines.append(
-            f"| {config} | {cve['recall@1']:.3f} | {cve['recall@5']:.3f} "
-            f"| {cve['recall@10']:.3f} | {cve['mrr']:.3f} "
-            f"| {graded['ndcg@10']:.3f} |"
+            f"| {config} | {cell(cve, 'recall@1')} | {cell(cve, 'recall@5')} "
+            f"| {cell(cve, 'recall@10')} | {cell(cve, 'mrr')} "
+            f"| {cell(graded, 'ndcg@10')} |"
         )
     return "\n".join(lines)
 
@@ -221,9 +176,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--events", required=True, type=Path, help="Path to Event JSONL")
     parser.add_argument(
         "--embeddings",
-        required=True,
         type=Path,
-        help="Vectors saved by semtriage.baseline --save-embeddings",
+        help="Vectors saved by semtriage.baseline --save-embeddings "
+        "(required when running retrieval configs)",
     )
     parser.add_argument(
         "--configs",
@@ -246,27 +201,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--save-runs", type=Path, help="Write retrieved ids as JSON")
     location = parser.add_mutually_exclusive_group()
-    location.add_argument("--index-path", type=Path, help="Persist the local Qdrant index")
     location.add_argument(
-        "--qdrant-url", help="Use a Qdrant server, e.g. http://127.0.0.1:6333 (recreates 'events')"
+        "--index-path",
+        type=Path,
+        help="Persist the local Qdrant index (small and test runs)",
+    )
+    location.add_argument(
+        "--qdrant-url",
+        help="Use a Qdrant server, e.g. http://127.0.0.1:6333 "
+        "(the path for full data; recreates 'events')",
     )
     args = parser.parse_args(argv)
 
     if not args.events.is_file():
         parser.error(f"events file not found: {args.events}")
-    if not args.embeddings.is_file():
-        parser.error(f"embeddings file not found: {args.embeddings}")
 
-    configs = tuple(part.strip() for part in args.configs.split(",") if part.strip())
-    if args.configs == "" and not args.load_runs:
-        parser.error('--configs "" requires --load-runs')
+    parts = tuple(part.strip() for part in args.configs.split(",") if part.strip())
     try:
-        if args.configs == "":
-            configs = ()
-        else:
-            configs = _validate_configs(configs)
+        configs = _validate_configs(parts) if parts else ()
     except ValueError as exc:
         parser.error(str(exc))
+    if not configs and not args.load_runs:
+        parser.error('--configs "" requires --load-runs')
+    if configs and args.embeddings is None:
+        parser.error("--embeddings is required when running retrieval configs")
+    if args.embeddings is not None and not args.embeddings.is_file():
+        parser.error(f"embeddings file not found: {args.embeddings}")
+    if args.save_runs is not None and not args.save_runs.parent.is_dir():
+        parser.error(f"save-runs parent directory not found: {args.save_runs.parent}")
     if any(config in M3_CONFIGS for config in configs) and args.sparse_cache is None:
         parser.error("m3 retrieval configs require --sparse-cache")
 
@@ -275,6 +237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _, test_indices = split_by_cve(kept, args.train_fraction)
         query_ids = [kept[index].event_id for index in test_indices]
         test_query_ids = set(query_ids)
+        events_by_id = {event.event_id: event for event in kept}
 
         loaded_runs: dict[str, dict[str, list[str]]] = {}
         loaded_names: set[str] = set(configs)
@@ -289,26 +252,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"loaded config name conflicts with computed or earlier config: {config}"
                     )
                 loaded_names.add(config)
-                for query_id in config_runs:
+                for query_id, doc_ids in config_runs.items():
                     if query_id not in test_query_ids:
                         parser.error(f"loaded run contains query id outside test split: {query_id}")
+                    for doc_id in doc_ids:
+                        if doc_id not in events_by_id:
+                            parser.error(f"loaded run contains unknown doc id: {doc_id}")
+                        if doc_id == query_id:
+                            parser.error(f"loaded run contains the query itself as a doc: {doc_id}")
+                        if events_by_id[doc_id].published > events_by_id[query_id].published:
+                            parser.error(
+                                f"loaded run contains a doc published after its query: {doc_id}"
+                            )
                 loaded_runs[config] = config_runs
 
         if not configs and not loaded_runs:
             parser.error("no runs to score")
 
-        text_label = read_text_mode(args.embeddings)
-        text_mode, max_chars = parse_text_mode_label(text_label)
-        ids = [event.event_id for event in kept]
-        texts = [build_text(event, text_mode, max_chars=max_chars) for event in kept]
-        dense, _ = read_embeddings(args.embeddings, ids, texts, text_mode=text_label)
-        m3 = (
-            read_sparse(args.sparse_cache, ids, texts, text_mode=text_label)
-            if args.sparse_cache is not None
-            else None
-        )
+        text_label = read_text_mode(args.embeddings) if args.embeddings is not None else "n/a"
 
+        runs: dict[str, dict[str, list[str]]] = {}
         if configs:
+            text_mode, max_chars = parse_text_mode_label(text_label)
+            ids = [event.event_id for event in kept]
+            texts = [build_text(event, text_mode, max_chars=max_chars) for event in kept]
+            dense, _ = read_embeddings(args.embeddings, ids, texts, text_mode=text_label)
+            m3 = (
+                read_sparse(args.sparse_cache, ids, texts, text_mode=text_label)
+                if any(config in M3_CONFIGS for config in configs)
+                else None
+            )
             sparse = bm25_encoder()
             client = make_client(args.index_path, args.qdrant_url)
             runs = collect_runs(
@@ -321,19 +294,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 client=client,
                 m3=m3,
             )
-        else:
-            runs = {}
+            if args.save_runs is not None:
+                try:
+                    args.save_runs.write_text(
+                        json.dumps(runs, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                except OSError as exc:
+                    parser.error(str(exc))
 
         reports = _reports_from_runs(kept, runs, query_ids)
         if loaded_runs:
-            loaded_reports = _reports_from_runs(kept, loaded_runs, query_ids)
-            reports.update(loaded_reports)
+            reports.update(_reports_from_runs(kept, loaded_runs, query_ids))
     except ValueError as exc:
         parser.error(str(exc))
 
-    print(format_ablation(reports, text_label=text_label, n_queries=len(test_indices)))
-    if args.save_runs is not None:
-        args.save_runs.write_text(json.dumps(runs, indent=2) + "\n")
+    print(
+        format_ablation(
+            reports,
+            text_label=text_label,
+            n_corpus=len(kept),
+            n_queries=len(test_indices),
+        )
+    )
     return 0
 
 
@@ -343,7 +326,6 @@ __all__ = [
     "load_runs",
     "make_client",
     "main",
-    "run_ablation",
 ]
 
 

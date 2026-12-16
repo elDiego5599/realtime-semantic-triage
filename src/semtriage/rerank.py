@@ -92,23 +92,24 @@ def rerank_runs(
     return reranked
 
 
-def _read_runs(path: Path) -> dict[str, dict[str, list[str]]]:
+def load_runs(path: Path) -> dict[str, dict[str, list[str]]]:
+    """Load and validate a saved ablation run JSON file."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path}: bad JSON ({exc.msg})") from exc
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ValueError(f"{path}: cannot read runs file ({exc})") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"unable to read runs file {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"{path}: runs JSON must be an object")
+        raise ValueError("runs JSON top level must be an object")
     for config, runs in data.items():
-        if not isinstance(config, str) or not isinstance(runs, dict):
-            raise ValueError(f"{path}: runs JSON must map config names to query rankings")
-        for query_id, doc_ids in runs.items():
-            if not isinstance(query_id, str) or not isinstance(doc_ids, list):
-                raise ValueError(f"{path}: bad run shape for config {config}")
-            if not all(isinstance(doc_id, str) for doc_id in doc_ids):
-                raise ValueError(f"{path}: bad run shape for config {config}")
+        if not isinstance(config, str):
+            raise ValueError("runs config names must be strings")
+        if not isinstance(runs, dict):
+            raise ValueError(f"runs for config {config!r} must be an object")
+        for query_id, ids in runs.items():
+            if not isinstance(query_id, str):
+                raise ValueError("run query ids must be strings")
+            if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+                raise ValueError(f"run for query {query_id!r} in config {config!r} must be a list")
     return data
 
 
@@ -155,7 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         texts = [build_text(event, text_mode, max_chars=max_chars) for event in kept]
         read_embeddings(args.embeddings, ids, texts, text_mode=text_label)
 
-        all_runs = _read_runs(args.runs)
+        all_runs = load_runs(args.runs)
         if args.config not in all_runs:
             parser.error(f"config not found in runs: {args.config}")
         config_runs = all_runs[args.config]
@@ -183,11 +184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.dumps({f"{args.config}+rerank": reranked}, indent=2) + "\n",
             encoding="utf-8",
         )
-    except ImportError as exc:
-        parser.error(str(exc))
-    except OSError as exc:
-        parser.error(str(exc))
-    except ValueError as exc:
+    except (ImportError, OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"Wrote {len(reranked)} reranked runs to {args.out}")
     return 0
@@ -197,6 +194,7 @@ __all__ = [
     "PAIR_BATCH",
     "Scorer",
     "bge_reranker",
+    "load_runs",
     "main",
     "rerank_runs",
 ]
