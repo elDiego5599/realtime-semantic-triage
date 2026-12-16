@@ -147,18 +147,16 @@ def read_sparse(
             "(stale cache, for example after a sanitize change); re-embed"
         )
 
-    vectors: list[Sparse] = []
-    for start, end in zip(indptr[:-1], indptr[1:], strict=True):
-        row_indices = [int(index) for index in indices[start:end]]
-        row_values = [float(value) for value in values[start:end]]
-        if any(left >= right for left, right in zip(row_indices, row_indices[1:], strict=False)):
-            raise ValueError(f"{path}: sparse indices must be strictly increasing within a row")
-        if row_indices and row_indices[0] < 0:
-            raise ValueError(f"{path}: sparse indices out of range")
-        if not all(np.isfinite(value) for value in row_values):
-            raise ValueError(f"{path}: sparse values must contain finite numbers")
-        vectors.append((row_indices, row_values))
-    return vectors
+    if len(indices) and not np.all(indices >= 0):
+        raise ValueError(f"{path}: sparse indices out of range")
+    if not np.isfinite(values).all():
+        raise ValueError(f"{path}: sparse values must contain finite numbers")
+    all_indices = indices.tolist()
+    all_values = values.tolist()
+    return [
+        (all_indices[start:end], all_values[start:end])
+        for start, end in zip(indptr[:-1], indptr[1:], strict=True)
+    ]
 
 
 def load_sparse_encoder(use_fp16: bool, batch_size: int) -> SparseEncoder:

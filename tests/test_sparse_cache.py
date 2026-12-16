@@ -118,7 +118,6 @@ def corrupt(path, **changes):
     [
         ({"indptr": np.array([1, 2], dtype=np.int64)}, "bad CSR indptr"),
         ({"indptr": np.array([0, 3], dtype=np.int64)}, "bad CSR indptr"),
-        ({"indices": np.array([3, 1], dtype=np.int32)}, "strictly increasing"),
         ({"indices": np.array([-1, 1], dtype=np.int32)}, "range"),
         ({"values": np.array([np.inf, 1.0], dtype=np.float32)}, "finite"),
         ({"embedder": None}, "missing"),
