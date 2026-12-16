@@ -8,7 +8,7 @@ pytest.importorskip("qdrant_client")
 
 from qdrant_client import QdrantClient  # noqa: E402
 
-from semtriage.index import build_index  # noqa: E402
+from semtriage.index import build_index, published_us  # noqa: E402
 from semtriage.models import Event, Source  # noqa: E402
 
 
@@ -18,8 +18,9 @@ def make_event(
     day: int,
     *,
     cwe: tuple[str, ...] = (),
+    when: datetime | None = None,
 ) -> Event:
-    when = datetime(2024, 1, day, tzinfo=UTC)
+    when = when or datetime(2024, 1, day, tzinfo=UTC)
     return Event(
         event_id=f"{source.value}:{event_id}",
         source=source,
@@ -77,14 +78,22 @@ def test_rebuild_recreates_collection() -> None:
 def test_payload_has_epoch_published() -> None:
     client = QdrantClient(":memory:")
     events = make_events()
+    events[1] = make_event(
+        Source.GHSA,
+        "two",
+        2,
+        cwe=("CWE-89", "CWE-79"),
+        when=datetime(2024, 1, 2, 0, 0, 0, 123456, tzinfo=UTC),
+    )
     build_index(client, events, make_dense(len(events)), ["a b", "b c", "d"], fake_sparse)
     payload = client.retrieve("events", ids=[1])[0].payload
     assert payload == {
         "event_id": "ghsa:two",
         "source": "ghsa",
-        "published": int(events[1].published.timestamp()),
+        "published": published_us(events[1].published),
         "cwe_ids": ["CWE-89", "CWE-79"],
     }
+    assert payload["published"] % 1_000_000 == 123456
 
 
 def test_stored_vectors_match_input() -> None:

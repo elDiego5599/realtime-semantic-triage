@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pytest
@@ -19,8 +19,9 @@ def make_event(
     *,
     cwe_ids: tuple[str, ...] = (),
     hour: int = 0,
+    when: datetime | None = None,
 ) -> Event:
-    when = datetime(2024, 1, day, hour, tzinfo=UTC)
+    when = when or datetime(2024, 1, day, hour, tzinfo=UTC)
     return Event(
         event_id=event_id,
         source=Source.NVD,
@@ -110,6 +111,27 @@ def test_date_rule_allows_same_time_excludes_self(
     assert "nvd:self" not in hits
     assert "nvd:dense" in hits
     assert "nvd:future" not in hits
+
+
+def test_subsecond_published_filter_excludes_later_in_same_second() -> None:
+    query_time = datetime(2024, 1, 3, 12, 0, 0, 250000, tzinfo=UTC)
+    events = [
+        make_event("nvd:earlier", 2, when=query_time - timedelta(milliseconds=250)),
+        make_event("nvd:later", 4, when=query_time + timedelta(milliseconds=500)),
+    ]
+    dense = np.eye(len(events), dtype=np.float32)
+    client = QdrantClient(":memory:")
+    build_index(client, events, dense, ["alpha", "beta"], fake_sparse)
+    query = make_event("nvd:query", 3, when=query_time)
+    hits = retrieve(
+        client,
+        query,
+        np.array([1.0, 0.0], dtype=np.float32),
+        ([1], [1.0]),
+        "dense",
+        limit=10,
+    )
+    assert hits == ["nvd:earlier"]
 
 
 def test_has_id_condition_excludes_point_id(

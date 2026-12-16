@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -25,8 +25,9 @@ def make_event(
     cwe_ids: tuple[str, ...] = (),
     products: tuple[str, ...] = (),
     text: str = "alpha advisory",
+    when: datetime | None = None,
 ) -> Event:
-    when = datetime(2024, 1, day, tzinfo=UTC)
+    when = when or datetime(2024, 1, day, tzinfo=UTC)
     return Event(
         event_id=f"{source.value}:{cve}",
         source=source,
@@ -197,6 +198,67 @@ def test_save_runs_json_roundtrip(tmp_path: Path, monkeypatch, capsys) -> None:
     computed = next(line for line in first_out.splitlines() if line.startswith("| dense |"))
     loaded = next(line for line in second_out.splitlines() if line.startswith("| dense |"))
     assert loaded == computed
+
+
+def test_save_load_runs_roundtrip_with_subsecond_published(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    query_time = datetime(2024, 1, 3, 12, 0, 0, 250000, tzinfo=UTC)
+    events = [
+        make_event(Source.NVD, "CVE-1", 1),
+        make_event(Source.NVD, "CVE-2", 2),
+        make_event(Source.NVD, "CVE-3", 3, when=query_time),
+        make_event(Source.GHSA, "CVE-1", 3, when=query_time - timedelta(milliseconds=250)),
+        make_event(Source.GHSA, "CVE-2", 3, when=query_time + timedelta(milliseconds=500)),
+    ]
+    dense = np.eye(len(events), dtype=np.float32)
+    monkeypatch.setattr(ablation, "bm25_encoder", lambda: FakeSparse())
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_text("".join(event.model_dump_json() + "\n" for event in events))
+    embeddings_path = tmp_path / "vectors.npz"
+    write_embeddings(
+        embeddings_path,
+        [event.event_id for event in events],
+        [event.text for event in events],
+        dense,
+        embedder="test",
+    )
+    saved = tmp_path / "runs.json"
+    assert (
+        ablation.main(
+            [
+                "--events",
+                str(events_path),
+                "--embeddings",
+                str(embeddings_path),
+                "--configs",
+                "dense",
+                "--save-runs",
+                str(saved),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    saved_docs = json.loads(saved.read_text())["dense"]["nvd:CVE-3"]
+    assert "ghsa:CVE-1" in saved_docs
+    assert "ghsa:CVE-2" not in saved_docs
+
+    assert (
+        ablation.main(
+            [
+                "--events",
+                str(events_path),
+                "--embeddings",
+                str(embeddings_path),
+                "--configs",
+                "",
+                "--load-runs",
+                str(saved),
+            ]
+        )
+        == 0
+    )
 
 
 def test_save_runs_missing_parent_dir_rejected(tmp_path: Path, monkeypatch) -> None:

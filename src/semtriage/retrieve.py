@@ -15,6 +15,7 @@ from qdrant_client.models import (
     SparseVector,
 )
 
+from semtriage.index import published_us
 from semtriage.models import Event
 
 CONFIGS = ("dense", "bm25", "hybrid", "hybrid+cwe", "m3-sparse", "m3-hybrid")
@@ -43,8 +44,8 @@ def retrieve(
     if config not in CONFIGS:
         raise ValueError(f"unknown retrieval config: {config}")
 
-    epoch = int(query.published.timestamp())
-    must = [FieldCondition(key="published", range=Range(lte=epoch))]
+    published_at = published_us(query.published)
+    must = [FieldCondition(key="published", range=Range(lte=published_at))]
     if point_id is not None:
         must_not = [HasIdCondition(has_id=[point_id])]
     else:

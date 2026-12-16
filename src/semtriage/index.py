@@ -1,6 +1,7 @@
 """Local Qdrant index over normalized advisory events."""
 
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 from qdrant_client import QdrantClient
@@ -20,6 +21,13 @@ from semtriage.sparse_cache import Sparse
 SparseEncoder = Callable[[Sequence[str]], list[tuple[list[int], list[float]]]]
 
 BATCH_SIZE = 1024
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def published_us(dt: datetime) -> int:
+    """Convert an aware datetime to exact integer microseconds since Unix epoch."""
+    return (dt.astimezone(UTC) - _EPOCH) // timedelta(microseconds=1)
 
 
 def bm25_encoder() -> SparseEncoder:
@@ -91,7 +99,7 @@ def build_index(
                 payload={
                     "event_id": events[row].event_id,
                     "source": events[row].source.value,
-                    "published": int(events[row].published.timestamp()),
+                    "published": published_us(events[row].published),
                     "cwe_ids": list(events[row].cwe_ids),
                 },
             )
