@@ -1,0 +1,168 @@
+# Evaluation Methodology
+
+## 1. Scope and Non-Goals
+
+This document records the evaluation protocol, data accounting, anti-leakage controls, full results, and threats to validity for `realtime-semantic-triage`.
+
+- **Scope:** One bounded offline snapshot (`2026-08-01` to `2026-10-31` UTC), one temporal CVE split, `BAAI/bge-m3` (fp16), `Qdrant/bm25` via `fastembed`, `BAAI/bge-reranker-v2-m3` (fp16), and a local Qdrant `v1.20.2` server.
+- **Non-goals:** No continuous polling service, no human relevance annotations outside CVE/CWE/product metadata, and no online serving p50/p95 SLA claims yet.
+
+## 2. Data Sources and Dataset Construction
+
+Primary feeds are NVD (`services.nvd.nist.gov/rest/json/cves/2.0`) and reviewed GitHub Security Advisories (`api.github.com/advisories?type=reviewed`). OSV and unreviewed GHSA were excluded after sampling showed OSV records are near-copies of NVD/GHSA (`0.94` median difflib similarity vs `0.07` between NVD and reviewed GHSA); see [ADR 0001](adr/0001-data-source.md).
+
+Pipeline stages in `semtriage-backfill` and `semtriage-dataset`:
+
+1. **Bronze backfill:** Date-range fetch with content-hash deduplication into append-only JSONL.
+2. **Latest-version selection:** Keep one record per `source_id` using the latest modification record.
+3. **Normalization:** Drop NVD rejected CVEs and withdrawn GHSAs; filter out negated NVD configurations/nodes (including `children` subtrees) and `vulnerable: false` CPE matches; extract normalized `cve_ids`, `cwe_ids`, `products`, `published`, and `title`/`summary`/`body`.
+4. **Sanitization:** Strip CVE IDs, GHSA IDs, advisory URLs, Markdown link URLs, `aliases`, and `related` before any truncation; dataset build fails closed if identifier patterns remain in sanitized text.
+5. **Text modes:** `full`, `truncate:1000` (cap at `1000` characters), and `lead:1000`.
+
+### Anti-Leakage Boundary
+
+| Field / Signal | Enters Embedded Text | Enters Evaluation / Filters | Notes |
+|---|---|---|---|
+| Title, sanitized summary, sanitized body | Yes | No | Stripped of CVE/GHSA IDs, URLs, `aliases`, `related` |
+| `cve_ids` | No (stripped) | Yes | Ground-truth cluster ID and CVE-exact qrels |
+| `cwe_ids` | No | Yes | Graded qrels and `hybrid+cwe` diagnostic filter |
+| `products` (normalized ecosystem/package or vulnerable CPE) | No | Yes | Graded qrels |
+| `published` | No | Yes | Microsecond `published_us <= query` filter in Qdrant |
+| `source` (`nvd` / `ghsa`) | No | Yes | Cross-source pair checks |
+
+### Data Accounting (`data/dataset/stats.json`)
+
+| Slice | Count | Notes |
+|---|---:|---|
+| Raw bronze NVD records | `45,274` | `1,043` dropped -> `44,231` events |
+| Raw bronze GHSA records | `3,032` | `232` dropped -> `2,800` events |
+| Total sanitized events | `47,031` | `44,231` NVD + `2,800` GHSA |
+| GHSA events without a CVE | `290` | Excluded from single-CVE supervised evaluation |
+| Single-CVE evaluation pool | `46,741` | `44,501` unique CVEs (`42,261` size-1 + `2,240` size-2 pairs) |
+| Cross-source publication lag (`2,240` pairs) | `4.2 h` median | `1,549` NVD-first, `691` GHSA-first, `0` same-time |
+| Temporal `tune` split | `32,859` | `31,151` CVEs (last CVE published `2026-10-10T17:17:00.437000+00:00`) |
+| Temporal `test` split | `13,882` | `13,350` CVEs (first CVE published `2026-10-10T17:17:00.593000+00:00`) |
+| Phase 2 test queries with CVE-relevant doc | `532` | `13,350` queries have no prior cross-source CVE doc |
+| Phase 2 test queries with graded-relevant doc | `4,014` | `9,868` queries have no prior graded-relevant doc |
+
+## 3. Data-Integrity Audits Before Freezing Metrics
+
+Two pre-freeze audits changed Phase 2 scoring and prevented inflated or leaked results:
+
+1. **Microsecond `published` timestamp filtering:** `40,989` of `47,031` events share an integer second with another event (up to `11` in the same second). Indexing `published` as whole seconds leaked same-second future documents into `retrieve` and depressed graded `nDCG@10` by ~`0.025`. Indexing exact integer microseconds (`published_us`) removed the leak and triggered a clean end-to-end re-run of retrieval and reranking.
+2. **Non-vulnerable and negated NVD CPE filtering (Issue #23):** Including CPE entries inside negated nodes or with `vulnerable: false` produced spurious product overlap in graded qrels. Filtering them dropped graded-relevant test queries from `4,040` to `4,014` (`26` spurious queries removed) and shifted graded `nDCG@10` upward by `+0.004` to `+0.007` across configurations without altering `events` count (`47,031`) or saved retrieval runs.
+
+## 4. Temporal Split Protocol
+
+- **Split-by-CVE (`semtriage.holdout`):** Order single-CVE events by each CVE's earliest `published` timestamp. The earliest `70%` of CVEs (`31,151` CVEs, `32,859` events) form `tune`; the remaining `30%` (`13,350` CVEs, `13,882` events) form `test`. Keeping all events of a CVE on the same side avoids cross-split pair leakage.
+- **Threshold transfer and pool-size control:** `holdout` sweeps thresholds `[0.60, 0.90]` at `0.01` steps on `tune` to maximize pairwise F1 (tie-break: lowest threshold), reports a `size-matched` tune slice (`14,146` events across the latest `13,350` tune CVEs) to control for pool size, and reports a non-deployable `test oracle`.
+- **Retrieval eligibility (`semtriage.ablation`):** All `46,741` single-CVE events are indexed in Qdrant; queries are all `13,882` `test` events. Candidates must satisfy `published_us <= query.published_us` and `event_id != query.event_id`.
+- **Split caveats:** Splitting by earliest CVE timestamp means late advisories belonging to `tune` CVEs can arrive after the `2026-10-10T17:17:00` boundary, and latest-version record selection can reflect post-publication text edits.
+
+## 5. Metrics and Relevance Definitions
+
+- **Deduplication (`Pairwise F1` and `B-cubed F1`):** Pairwise precision/recall/F1 evaluate unordered cross-source event pairs inside predicted clusters. `B-cubed F1` averages per-event precision and recall over all `46,741` events. Because `42,261` of `44,501` CVEs are singletons, `all-singletons` already scores `0.975` B3 F1 (`1.000` P, `0.952` R), and `bge-m3` `single-link` at `t=0.75` reaches `0.976` B3 F1 while scoring only `0.119` pairwise F1. Pairwise F1 is therefore the primary metric.
+- **Retrieval (`R@1`, `R@5`, `R@10`, `MRR`, `nDCG@10`):**
+  - **CVE-exact qrels (`n=532`):** Binary gain `1.0` for any candidate sharing a CVE (`published_us <= query`).
+  - **Graded qrels (`n=4,014`):** Gain `2.0` for cross-source CVE match; gain `1.0` for any-source event sharing at least one `cwe_id` and one normalized `product` (`published_us <= query`).
+  - Metrics average over queries with at least one relevant candidate (`532` for CVE-exact metrics, `4,014` for graded `nDCG@10`). Do not compare values across different denominators (`13,882`, `532`, `4,014`).
+
+## 6. Phase 1: Semantic Deduplication Results
+
+### Holdout Comparison (`BAAI/bge-m3` fp16, Cross-Source Pairs)
+
+| Text Mode | Rule | Split | Threshold | Clusters | Pairwise P | Pairwise R | Pairwise F1 | B3 F1 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `truncate:1000` | `single-link` | `tune` | `0.81` | `31,499` | `0.535` | `0.691` | `0.603` | `0.988` |
+| `truncate:1000` | `single-link` | `tune (size-matched)` | `0.81` | `13,513` | `0.526` | `0.710` | `0.604` | `0.988` |
+| `truncate:1000` | `single-link` | `test` | `0.81` | `13,548` | `0.877` | `0.603` | `0.715` | `0.992` |
+| `truncate:1000` | `single-link` | `test oracle` | `0.80` | `13,491` | `0.778` | `0.680` | `0.726` | `0.992` |
+| `truncate:1000` | `mutual-best` | `tune` | `0.72` | `31,217` | `0.952` | `0.915` | `0.933` | `0.997` |
+| `truncate:1000` | `mutual-best` | `tune (size-matched)` | `0.72` | `13,381` | `0.963` | `0.926` | `0.944` | `0.997` |
+| `truncate:1000` | `mutual-best` | `test` | `0.72` | `13,395` | `0.967` | `0.885` | `0.924` | `0.997` |
+| `truncate:1000` | `mutual-best` | `test oracle` | `0.73` | `13,403` | `0.977` | `0.880` | `0.926` | `0.997` |
+| `full` | `single-link` | `test` | `0.81` | `13,532` | `0.852` | `0.626` | `0.722` | `0.992` |
+| `full` | `mutual-best` | `test` | `0.73` | `13,404` | `0.975` | `0.876` | `0.923` | `0.997` |
+| `lead:1000` | `single-link` | `test` | `0.81` | `13,607` | `0.772` | `0.477` | `0.590` | `0.989` |
+| `lead:1000` | `mutual-best` | `test` | `0.71` | `13,408` | `0.960` | `0.855` | `0.905` | `0.997` |
+
+### Reference Baselines on Full Pool (`46,741` Single-CVE Events)
+
+| Baseline | Clusters | Pairwise P | Pairwise R | Pairwise F1 | B3 F1 |
+|---|---:|---:|---:|---:|---:|
+| `all-singletons` | `46,741` | `n/a` | `0.000` | `0.000` | `0.975` |
+| `hashing-256` (`single-link`, best in sweep at `t=0.95`) | `39,852` | `0.001` | `0.036` | `0.001` | `0.901` |
+| `bge-m3` (`single-link`, `full`, `t=0.75`) | `43,259` | `0.063` | `0.939` | `0.119` | `0.976` |
+| `bge-m3` (`single-link`, `full`, `t=0.82`) | `45,275` | `0.622` | `0.583` | `0.602` | `0.987` |
+
+### Error Analysis (`semtriage.errors`, `bge-m3` Single-Link `t=0.82`, Full Pool)
+
+- `217` direct false edges produced `795` false merged pairs (largest predicted cluster: `22` events), alongside `1,306` true pairs and `934` missed duplicates.
+- `71.4%` of direct false edges and `84.4%` of false merges share at least one metadata field, led by CWE (`71.4%` direct, `66.8%` merges) and CNA (`39.7%` merges), showing that boilerplate vulnerability descriptions drive transitive chaining under `single-link`.
+- Replacing `single-link` with `mutual-best` eliminates transitive chains (`+0.209` test pairwise F1 on `truncate:1000`), at the cost of capping cluster size at `2`.
+
+## 7. Phase 2: Hybrid Retrieval and Reranking
+
+### Configuration Matrix
+
+| Config | Dense Vector | Sparse Vector | Fusion / Stage 2 | CWE Payload Filter | Retrieval Limit |
+|---|---|---|---|---|---|
+| `dense` | `bge-m3` dense (1024-d) | None | Single-stage | No | `100` |
+| `bm25` | None | `Qdrant/bm25` | Single-stage | No | `100` |
+| `hybrid` | `bge-m3` dense | `Qdrant/bm25` | Qdrant RRF (`prefetch=100`) | No | `100` |
+| `hybrid+cwe` | `bge-m3` dense | `Qdrant/bm25` | Qdrant RRF (`prefetch=100`) | Yes (when query has CWEs) | `100` |
+| `m3-sparse` | None | `bge-m3` sparse lexical weights | Single-stage | No | `100` |
+| `m3-hybrid` | `bge-m3` dense | `bge-m3` sparse lexical weights | Qdrant RRF (`prefetch=100`) | No | `100` |
+| `hybrid+rerank` | `bge-m3` dense | `Qdrant/bm25` | Qdrant RRF + `BAAI/bge-reranker-v2-m3` fp16 top-50 rerank (`max_length=1024`) | No | `100` (top `50` reordered) |
+
+### Full Ablation (`truncate:1000`, `46,741` Corpus, `13,882` Test Queries)
+
+| Config | R@1 (`n=532`) | R@5 (`n=532`) | R@10 (`n=532`) | MRR (`n=532`) | nDCG@10 graded (`n=4,014`) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `dense` | `0.729` | `0.891` | `0.904` | `0.803` | `0.716` | Best standalone dense graded ranking |
+| `bm25` | `0.778` | `0.889` | `0.895` | `0.828` | `0.643` | Highest R@1 among non-CWE configs; weak graded nDCG |
+| `hybrid` | `0.773` | `0.900` | `0.908` | `0.831` | `0.696` | Default choice: best non-CWE MRR and balanced recall/graded quality |
+| `hybrid+cwe*` | `0.838` | `0.927` | `0.945` | `0.880` | `0.932*` | `*` Circularly inflated graded nDCG (filter matches qrel CWE signal) |
+| `m3-sparse` | `0.774` | `0.895` | `0.902` | `0.825` | `0.695` | Matches `hybrid` graded nDCG without `bm25` IDF |
+| `m3-hybrid` | `0.746` | `0.900` | `0.906` | `0.815` | `0.716` | Lower R@1 and MRR than `hybrid` |
+| `hybrid+rerank` | `0.735` | `0.895` | `0.925` | `0.807` | `0.654` | Best non-CWE R@10 (`+0.017` over `hybrid`), lower R@1/MRR/nDCG@10 |
+
+### Text-Mode Sensitivity (`full` vs `truncate:1000`, Pre-Microsecond/Pre-#23 Diagnostic)
+
+Evaluated on the same `13,882` test queries (`532` CVE-exact, `4,040` graded before Issue #23):
+
+| Config | Mode | R@1 | R@5 | R@10 | MRR | nDCG@10 graded |
+|---|---|---:|---:|---:|---:|---:|
+| `dense` | `full` | `0.703` | `0.880` | `0.900` | `0.784` | `0.685` |
+| `bm25` | `full` | `0.523` | `0.697` | `0.786` | `0.609` | `0.596` |
+| `hybrid` | `full` | `0.613` | `0.891` | `0.902` | `0.733` | `0.659` |
+| `hybrid+cwe*` | `full` | `0.722` | `0.917` | `0.932` | `0.813` | `0.892*` |
+
+Long GHSA Markdown write-ups dilute BM25 term weighting in `full` mode (`0.523` R@1 / `0.609` MRR vs `0.778` / `0.828` under `truncate:1000`), which drags RRF `hybrid` down to `0.613` R@1. Phase 2 retrieval was not run on `lead:1000`.
+
+### Compute & Resource Measurements
+
+Measured on an RTX 5070 12 GB GPU host against local `qdrant/qdrant:v1.20.2` (`127.0.0.1:6333`):
+- **6-config retrieval run (`semtriage.ablation`):** `5m28.87s` wall clock, `1.84 GiB` (`1,929,120` KB) max RSS.
+- **Cross-encoder rerank (`semtriage.rerank --config hybrid --depth 50`, FP16 default):** `44m56.99s` wall clock for `13,882` queries, `5.14 GiB` (`5,388,652` KB) max RSS, `5,438 MiB` (`5.31 GiB`) peak VRAM.
+
+## 8. Reproducibility, Software Verification, and Threats to Validity
+
+### Reproducibility Checklist
+
+- Lockfile: `uv.lock` pinned (`Python >= 3.12`, `qdrant-client >= 1.20.0`, `fastembed >= 0.9.1`, `flagembedding >= 1.4.2`).
+- Qdrant server: `qdrant/qdrant:v1.20.2`.
+- Models: `BAAI/bge-m3` (`fp16`), `BAAI/bge-reranker-v2-m3` (`fp16`), `Qdrant/bm25`.
+- Determinism: dataset builder sorts records deterministically; `semtriage.ablation --load-runs` rejects any candidate with `published_us > query.published_us` and refuses mismatched event snapshots.
+- Software verification: `766` pytest tests pass under `uv run --group retrieval pytest` (`703` passed, `3` skipped under core-only `uv run pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
+
+### Threats to Validity
+
+| Threat | Category | Impact | Planned Mitigation |
+|---|---|---|---|
+| Latest-version text vs `published` filter | Internal | Post-publication edits can enter embedded text for older `published` timestamps | Reconstruct as-of-time text snapshots for longitudinal audit |
+| Split-by-CVE date overlap | Internal | Later advisories of `tune` CVEs can cross the split boundary timestamp | Add strict wall-clock cutoff diagnostic |
+| CWE circularity in `hybrid+cwe` | Construct | Inflates graded `nDCG@10` (`0.932`) because qrels also use CWE | Score graded relevance without CWE overlap or evaluate human labels |
+| Missing confidence intervals | Statistical | Small differences (`bm25` `0.778` vs `hybrid` `0.773` R@1 on `532` queries) may not be significant | Add paired bootstrap CIs on `532` and `4,014` query sets |
+| Single 3-month snapshot | External | NVD backlog, CNA phrasing, and GHSA cadence shift over time | Re-evaluate on a fresh window |
+| Batch ablation runtime vs online SLA | External | Batch metrics do not measure live p50/p95 query or upsert latency | Phase 3 serving latency benchmark (Issue #24) |
