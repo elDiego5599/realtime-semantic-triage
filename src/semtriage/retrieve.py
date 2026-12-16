@@ -7,6 +7,7 @@ from qdrant_client.models import (
     Filter,
     Fusion,
     FusionQuery,
+    HasIdCondition,
     MatchAny,
     MatchValue,
     Prefetch,
@@ -36,6 +37,7 @@ def retrieve(
     *,
     limit: int = 100,
     collection: str = "events",
+    point_id: int | None = None,
 ) -> list[str]:
     """Retrieve event ids best first using the requested configuration."""
     if config not in CONFIGS:
@@ -43,7 +45,10 @@ def retrieve(
 
     epoch = int(query.published.timestamp())
     must = [FieldCondition(key="published", range=Range(lte=epoch))]
-    must_not = [FieldCondition(key="event_id", match=MatchValue(value=query.event_id))]
+    if point_id is not None:
+        must_not = [HasIdCondition(has_id=[point_id])]
+    else:
+        must_not = [FieldCondition(key="event_id", match=MatchValue(value=query.event_id))]
 
     if config == "hybrid+cwe" and query.cwe_ids:
         must.append(
@@ -71,40 +76,27 @@ def retrieve(
     if not sparse_indices:
         if config in ("bm25", "m3-sparse"):
             return []
-        if config in ("hybrid", "hybrid+cwe", "m3-hybrid"):
+        prefetch = [
+            Prefetch(
+                query=dense_vector.tolist(),
+                using="dense",
+                filter=query_filter,
+                limit=limit,
+            )
+        ]
+    else:
+        sparse = SparseVector(indices=sparse_indices, values=sparse_values)
+        if config in ("bm25", "m3-sparse"):
             result = client.query_points(
                 collection,
-                prefetch=[
-                    Prefetch(
-                        query=dense_vector.tolist(),
-                        using="dense",
-                        filter=query_filter,
-                        limit=limit,
-                    )
-                ],
-                query=FusionQuery(fusion=Fusion.RRF),
+                query=sparse,
+                using=sparse_field,
                 query_filter=query_filter,
                 limit=limit,
                 with_payload=["event_id"],
             )
             return [point.payload["event_id"] for point in result.points]
-
-    sparse = SparseVector(indices=sparse_indices, values=sparse_values)
-
-    if config in ("bm25", "m3-sparse"):
-        result = client.query_points(
-            collection,
-            query=sparse,
-            using=sparse_field,
-            query_filter=query_filter,
-            limit=limit,
-            with_payload=["event_id"],
-        )
-        return [point.payload["event_id"] for point in result.points]
-
-    result = client.query_points(
-        collection,
-        prefetch=[
+        prefetch = [
             Prefetch(
                 query=dense_vector.tolist(),
                 using="dense",
@@ -117,7 +109,11 @@ def retrieve(
                 filter=query_filter,
                 limit=limit,
             ),
-        ],
+        ]
+
+    result = client.query_points(
+        collection,
+        prefetch=prefetch,
         query=FusionQuery(fusion=Fusion.RRF),
         query_filter=query_filter,
         limit=limit,

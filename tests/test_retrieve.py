@@ -112,6 +112,50 @@ def test_date_rule_allows_same_time_excludes_self(
     assert "nvd:future" not in hits
 
 
+def test_has_id_condition_excludes_point_id(
+    retrieval_setup: tuple[QdrantClient, list[Event], np.ndarray],
+) -> None:
+    client, events, dense = retrieval_setup
+    query = make_event("nvd:query", 3)
+    plain = retrieve(client, query, dense[0], ([1], [1.0]), "dense", limit=10)
+    excluded = retrieve(client, query, dense[0], ([1], [1.0]), "dense", limit=10, point_id=0)
+    assert "nvd:self" in plain
+    assert "nvd:self" not in excluded
+    assert excluded == [hit for hit in plain if hit != "nvd:self"]
+
+
+def test_hybrid_rrf_order_differs_from_single_lists() -> None:
+    events = [
+        make_event("nvd:d1", 1),
+        make_event("nvd:d2", 2),
+        make_event("nvd:d4", 3),
+        make_event("nvd:d5", 4),
+        make_event("nvd:d6", 5),
+        make_event("nvd:d3", 6),
+    ]
+    dense = np.array(
+        [
+            [1.0, 0.0],
+            [0.95, 0.3],
+            [0.9, 0.4],
+            [0.85, 0.5],
+            [0.8, 0.6],
+            [0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    client = QdrantClient(":memory:")
+    build_index(client, events, dense, ["", "beta", "gamma", "", "", "alpha"], fake_sparse)
+    query = make_event("nvd:query", 7)
+    sparse_query = ([1, 2, 3], [100.0, 2.0, 1.0])
+    dense_hits = retrieve(client, query, dense[0], sparse_query, "dense", limit=10)
+    bm25_hits = retrieve(client, query, dense[0], sparse_query, "bm25", limit=10)
+    hybrid_hits = retrieve(client, query, dense[0], sparse_query, "hybrid", limit=10)
+    assert dense_hits == ["nvd:d1", "nvd:d2", "nvd:d4", "nvd:d5", "nvd:d6", "nvd:d3"]
+    assert bm25_hits == ["nvd:d3", "nvd:d2", "nvd:d4"]
+    assert hybrid_hits == ["nvd:d2", "nvd:d3", "nvd:d1", "nvd:d4", "nvd:d5", "nvd:d6"]
+
+
 def test_cwe_filter_keeps_only_shared_cwe(
     retrieval_setup: tuple[QdrantClient, list[Event], np.ndarray],
 ) -> None:
