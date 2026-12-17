@@ -91,7 +91,7 @@ Real `POST /diagnose` capture from the `532`-event GPU evaluation (`hybrid` retr
 | Phase 1 deduplication | Evaluated | `bge-m3` fp16 + `mutual-best` vs `single-link` and `hashing-256` baselines across 3 text modes |
 | Phase 2 retrieval + rerank | Evaluated | All 7 configs (`dense`, `bm25`, `hybrid`, `hybrid+cwe`, `m3-sparse`, `m3-hybrid`, `hybrid+rerank`) on Qdrant |
 | Phase 3 live serving path | Implemented & evaluated | Deterministic UUIDv5 Qdrant serving (`semtriage.serve`), causal streaming dedup (`0.909` test pairwise F1), GPU replay latency benchmark (`49.1 ms` p50 `hybrid`), FastAPI service (`semtriage-api`), incremental poller (`semtriage-poller`) |
-| Software checks | Passing | `853` passed (`uv run --group serve pytest`), `835` passed / `2` skipped (`uv run --isolated --group retrieval pytest`), `739` passed / `17` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
+| Software checks | Passing | `854` passed (`uv run --group serve pytest`), `835` passed / `2` skipped (`uv run --isolated --group retrieval pytest`), `739` passed / `17` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
 | Phase 4 local LLM diagnosis | Implemented & evaluated | Local Ollama `qwen3:8b` diagnosis (`semtriage.diagnose`), read-only `POST /diagnose`, deterministic `semtriage.diagnose_eval` (`100.0%` schema valid, `483/483` (`100.0%`) CVE-overlap grounding, `1.58 s` / `1.81 s` warm p50, `8.98 GiB` peak VRAM) |
 
 ## Verified Results at a Glance
@@ -271,7 +271,7 @@ Run Qdrant and `semtriage-api` locally with CPU-only `hashing-256` dense + `Qdra
 docker compose up --build
 ```
 
-Then open Swagger UI at `http://127.0.0.1:8000/docs`, or query `POST /triage` (default key `demo-local-key`):
+Then open Swagger UI at `http://127.0.0.1:8000/docs` (click `Authorize` and enter `demo-local-key` for `X-API-Key`), or query `POST /triage`:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/triage \
@@ -297,6 +297,10 @@ curl -sS -X POST http://127.0.0.1:8000/triage \
     "limit": 5
   }'
 ```
+
+![FastAPI Swagger UI overview showing Authorize and triage/diagnose endpoints](docs/assets/swagger-docs.png)
+
+![Live POST /triage response in Swagger UI returning nvd:CVE-2026-110634 as rank-1 hit](docs/assets/swagger-triage.jpg)
 
 To enable `POST /diagnose` against a local Ollama daemon running on your host (`qwen3:8b`), start with:
 
@@ -423,4 +427,4 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run --group serve pytest` passes all `853` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `835` with `2` skipped optional `fastapi` tests, and `uv run --isolated pytest` passes `739` with `17` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
+`uv run --group serve pytest` passes all `854` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `835` with `2` skipped optional `fastapi` tests, and `uv run --isolated pytest` passes `739` with `17` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
