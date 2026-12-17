@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,9 +13,15 @@ from pathlib import Path
 import httpx
 
 from semtriage.baseline import labeled_events, load_events
-from semtriage.diagnose import DegradeReason, DiagnosisOutcome, OllamaConfig, diagnose_event
+from semtriage.diagnose import (
+    DegradeReason,
+    DiagnosisHit,
+    DiagnosisOutcome,
+    OllamaConfig,
+    diagnose_event,
+)
 from semtriage.holdout import split_by_cve
-from semtriage.models import Event
+from semtriage.models import Event, Source
 
 
 def _published_us(value: datetime) -> int:
@@ -30,24 +37,101 @@ def _percentile(values: Sequence[float], p: float) -> float | None:
     return ordered[min(len(ordered) - 1, round((len(ordered) - 1) * p))]
 
 
+def _cve_overlap_events(selected: Sequence[Event], pool: Sequence[Event]) -> list[Event]:
+    """Keep events that have at least one causal prior event sharing a CVE in `pool`."""
+    earliest: dict[str, tuple[int, int]] = {}
+    for ev in pool:
+        ts = _published_us(ev.published)
+        for cve in ev.cve_ids:
+            if cve not in earliest or ts < earliest[cve][0]:
+                earliest[cve] = (ts, 1)
+            elif ts == earliest[cve][0]:
+                earliest[cve] = (ts, earliest[cve][1] + 1)
+
+    overlap: list[Event] = []
+    for ev in selected:
+        ts = _published_us(ev.published)
+        if any(
+            ts > earliest[cve][0] or (ts == earliest[cve][0] and earliest[cve][1] >= 2)
+            for cve in ev.cve_ids
+            if cve in earliest
+        ):
+            overlap.append(ev)
+    return overlap
+
+
 def select_eval_events(
     events: Sequence[Event],
     *,
     split: str = "test",
     train_fraction: float = 0.7,
     max_events: int = 200,
+    cve_overlap_only: bool = False,
 ) -> list[Event]:
     if max_events < 0:
         raise ValueError("max_events must be non-negative")
     if split == "all":
+        pool = list(events)
         selected = list(events)
     elif split == "test":
         kept, _, _ = labeled_events(events)
         _, indices = split_by_cve(kept, train_fraction)
+        pool = kept
         selected = [kept[i] for i in indices]
     else:
         raise ValueError(f"unknown split: {split}")
+    if cve_overlap_only:
+        selected = _cve_overlap_events(selected, pool)
     return sorted(selected, key=lambda e: (_published_us(e.published), e.event_id))[:max_events]
+
+
+def pick_sample_priority(
+    event: Event, outcome: DiagnosisOutcome, *, has_shared_citation: bool
+) -> int:
+    """Rank non-degraded diagnosis samples for portfolio capture (0=skip, 3=best)."""
+    if outcome.degraded or outcome.diagnosis is None:
+        return 0
+    if has_shared_citation and event.source == Source.GHSA:
+        return 3
+    if has_shared_citation:
+        return 2
+    return 1
+
+
+def build_sample_payload(
+    event: Event,
+    hits: Sequence[DiagnosisHit],
+    outcome: DiagnosisOutcome,
+    *,
+    config: str,
+    limit: int,
+    retrieve_ms: float,
+    shared_cves: Sequence[str] = (),
+) -> dict[str, object]:
+    """Build a JSON-serializable POST /diagnose request/response sample."""
+    return {
+        "request": {
+            "event": event.model_dump(mode="json"),
+            "config": config,
+            "limit": limit,
+        },
+        "response": {
+            "event_id": event.event_id,
+            "hits": [
+                {"event_id": hit.event_id, "score": hit.score, "text": hit.text} for hit in hits
+            ],
+            "diagnosis": outcome.diagnosis.model_dump() if outcome.diagnosis is not None else None,
+            "degraded": outcome.degraded,
+            "reason": outcome.reason,
+            "model": outcome.model,
+            "timings": {
+                "retrieve_ms": retrieve_ms,
+                "diagnose_ms": outcome.diagnose_ms,
+                "total_ms": retrieve_ms + outcome.diagnose_ms,
+            },
+        },
+        "shared_cves": sorted(shared_cves),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +293,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ollama-model")
     parser.add_argument("--ollama-timeout", type=float)
     parser.add_argument("--triage-check", type=int, default=0)
+    parser.add_argument("--cve-overlap-only", action="store_true")
+    parser.add_argument("--save-sample", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     if args.triage_check < 0:
@@ -229,6 +315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         split=args.split,
         train_fraction=args.train_fraction,
         max_events=args.max_events,
+        cve_overlap_only=args.cve_overlap_only,
     )
     base_config = OllamaConfig.from_env()
     config = OllamaConfig(
@@ -273,6 +360,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             retrieval_only.append(checked.timings.total_ms)
         by_id = {event.event_id: frozenset(event.cve_ids) for event in loaded_events}
+        best_priority = 0
+        best_sample: dict[str, object] | None = None
         http_timeout = httpx.Timeout(config.timeout, connect=config.connect_timeout)
         with httpx.Client(timeout=http_timeout) as http_client:
             for event in events:
@@ -295,11 +384,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 hits = result.hits
                 outcome = diagnose_event(query, hits, config=config, http_client=http_client)
+                hit_cves = {h.event_id: by_id.get(h.event_id, frozenset()) for h in hits}
+                query_cves = frozenset(event.cve_ids)
+                if args.save_sample is not None and outcome.diagnosis is not None:
+                    cited_cves: set[str] = set()
+                    for cid in outcome.diagnosis.citations:
+                        cited_cves.update(hit_cves.get(cid, frozenset()) & query_cves)
+                    priority = pick_sample_priority(
+                        event, outcome, has_shared_citation=bool(cited_cves)
+                    )
+                    if priority > best_priority:
+                        best_priority = priority
+                        best_sample = build_sample_payload(
+                            event,
+                            hits,
+                            outcome,
+                            config=args.config,
+                            limit=args.limit,
+                            retrieve_ms=result.timings.total_ms,
+                            shared_cves=sorted(cited_cves),
+                        )
                 records.append(
                     EvalRecord(
                         event.event_id,
-                        frozenset(event.cve_ids),
-                        {h.event_id: by_id.get(h.event_id, frozenset()) for h in hits},
+                        query_cves,
+                        hit_cves,
                         len(hits),
                         result.timings.total_ms,
                         outcome,
@@ -315,7 +424,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(report)
     if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(report + "\n", encoding="utf-8")
+    if args.save_sample is not None and best_sample is not None:
+        args.save_sample.parent.mkdir(parents=True, exist_ok=True)
+        args.save_sample.write_text(json.dumps(best_sample, indent=2) + "\n", encoding="utf-8")
     return 0
 
 
