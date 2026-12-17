@@ -209,7 +209,7 @@ Resource usage:
 - Qdrant server: `qdrant/qdrant:v1.20.2`.
 - Models: `BAAI/bge-m3` (`fp16`), `BAAI/bge-reranker-v2-m3` (`fp16`), `Qdrant/bm25`, `qwen3:8b` via Ollama (`127.0.0.1:11434`).
 - Determinism: dataset builder sorts records deterministically; `semtriage.ablation --load-runs` rejects any candidate with `published_us > query.published_us` and refuses mismatched event snapshots.
-- Software verification: `853` pytest tests pass under `uv run --group serve pytest` (`835` passed, `2` skipped under `uv run --isolated --group retrieval pytest`; `739` passed, `17` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
+- Software verification: `854` pytest tests pass under `uv run --group serve pytest` (`835` passed, `2` skipped under `uv run --isolated --group retrieval pytest`; `739` passed, `17` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
 
 ### Threats to Validity
 

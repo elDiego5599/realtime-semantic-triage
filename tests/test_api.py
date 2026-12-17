@@ -761,3 +761,23 @@ def test_lifespan_closes_owned_client_and_resolves_reranker_and_m3(
         assert res.json()["reranked"] is True
     assert closed is True
     assert reranker_fp16_calls == [False]
+
+
+def test_openapi_exposes_api_key_security_scheme() -> None:
+    embedder = HashingEmbedder(dim=16)
+    client = seed_index([], embedder)
+    app = create_app(client=client, embedder=embedder, sparse=fake_sparse, api_key="secret")
+
+    schema = app.openapi()
+    schemes = schema.get("components", {}).get("securitySchemes", {})
+    assert schemes == {
+        "APIKeyHeader": {
+            "type": "apiKey",
+            "in": "header",
+            "name": "X-API-Key",
+        }
+    }
+    paths = schema["paths"]
+    assert "security" not in paths["/healthz"]["get"]
+    assert paths["/triage"]["post"]["security"] == [{"APIKeyHeader": []}]
+    assert paths["/diagnose"]["post"]["security"] == [{"APIKeyHeader": []}]

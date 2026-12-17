@@ -14,7 +14,8 @@ from contextlib import asynccontextmanager
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client import QdrantClient
 
@@ -196,10 +197,14 @@ def create_app(
 
     app = FastAPI(title="semtriage", lifespan=lifespan)
 
-    def _require_api_key(request: Request) -> None:
+    api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+    def _require_api_key(
+        request: Request,
+        provided: str | None = Security(api_key_header),
+    ) -> None:
         expected: str = request.app.state.api_key
-        provided = request.headers.get("X-API-Key", "")
-        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        if not hmac.compare_digest((provided or "").encode("utf-8"), expected.encode("utf-8")):
             raise HTTPException(status_code=401, detail="invalid API key")
 
     def _validate_request(body: TriageRequest | DiagnoseRequest, meta: object) -> str:
@@ -257,10 +262,9 @@ def create_app(
         """Report liveness without touching any backend."""
         return {"status": "ok"}
 
-    @app.post("/triage")
+    @app.post("/triage", dependencies=[Depends(_require_api_key)])
     def triage(body: TriageRequest, request: Request) -> TriageResponse:
         """Retrieve similar prior events for one event, optionally indexing it."""
-        _require_api_key(request)
         state = request.app.state
         query_text = _validate_request(body, state.meta)
 
@@ -298,10 +302,11 @@ def create_app(
             ),
         )
 
-    @app.post("/diagnose", response_model=DiagnoseResponse)
+    @app.post(
+        "/diagnose", response_model=DiagnoseResponse, dependencies=[Depends(_require_api_key)]
+    )
     def diagnose(body: DiagnoseRequest, request: Request) -> DiagnoseResponse:
         """Retrieve similar prior advisories and ask local Ollama for a cited diagnosis."""
-        _require_api_key(request)
         state = request.app.state
         query_text = _validate_request(body, state.meta)
         started = time.perf_counter_ns()
