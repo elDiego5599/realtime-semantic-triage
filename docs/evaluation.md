@@ -4,8 +4,8 @@
 
 This document records the evaluation protocol, data accounting, anti-leakage controls, full results, and threats to validity for `realtime-semantic-triage`.
 
-- **Scope:** One bounded offline snapshot (`2026-08-01` to `2026-10-31` UTC), one temporal CVE split, `BAAI/bge-m3` (fp16), `Qdrant/bm25` via `fastembed`, `BAAI/bge-reranker-v2-m3` (fp16), and a local Qdrant `v1.20.2` server.
-- **Non-goals:** No continuous polling service, no human relevance annotations outside CVE/CWE/product metadata, and no online serving p50/p95 SLA claims yet.
+- **Scope:** One bounded offline snapshot (`2026-08-01` to `2026-10-31` UTC), one temporal CVE split, `BAAI/bge-m3` (fp16), `Qdrant/bm25` via `fastembed`, `BAAI/bge-reranker-v2-m3` (fp16), a local Qdrant `v1.20.2` server, and Phase 3 causal streaming dedup plus chronological Qdrant replay latency (`semtriage.replay`).
+- **Non-goals:** No human relevance annotations outside CVE/CWE/product metadata, and the offline single-client replay latency baseline is not a production SLA.
 
 ## 2. Data Sources and Dataset Construction
 
@@ -146,15 +146,42 @@ Measured on an RTX 5070 12 GB GPU host against local `qdrant/qdrant:v1.20.2` (`1
 - **6-config retrieval run (`semtriage.ablation`):** `5m28.87s` wall clock, `1.84 GiB` (`1,929,120` KB) max RSS.
 - **Cross-encoder rerank (`semtriage.rerank --config hybrid --depth 50`, FP16 default):** `44m56.99s` wall clock for `13,882` queries, `5.14 GiB` (`5,388,652` KB) max RSS, `5,438 MiB` (`5.31 GiB`) peak VRAM.
 
-## 8. Reproducibility, Software Verification, and Threats to Validity
+## 8. Phase 3: Causal Streaming Deduplication and Replay Latency
+
+### Causal Streaming Deduplication (`semtriage.replay dedup`)
+
+Events are replayed in strict chronological `(published_us, event_id)` order with no future lookahead using the `greedy unclaimed-once` rule: each incoming event links to at most one earlier unclaimed cross-source event whose cosine similarity is at least `t=0.72` (transferred from `tune`).
+
+| Split | Events | Clusters | Links | Pairwise P | Pairwise R | Pairwise F1 | B3 F1 | Delta vs Offline `mutual-best` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `test` | `13,882` | `13,378` | `504` | `0.935` | `0.885` | `0.909` | `0.997` | `-0.015` (vs `0.924`) |
+| `all` | `46,741` | `44,472` | `2,269` | `0.874` | `0.885` | `0.880` | `0.994` | `n/a` |
+
+### Chronological Replay Stage Latency (`semtriage.replay latency`)
+
+Protocol: `32,859` `tune`-split seed events pre-indexed into a dedicated clean Qdrant `v1.20.2` collection (`replay_bench_hybrid` or `replay_bench_rerank`), followed by `5` unmeasured warmup calls and `200` chronological `test` events with `upsert=True`, `BAAI/bge-m3` fp16, and `truncate:1000` on an RTX 5070 12 GB (`sm_120`, PyTorch `2.15.0+cu132`, CUDA `13.2`). Because `replay latency` runs sequentially from a single client against localhost Qdrant, these numbers measure an offline replay baseline rather than a production SLA.
+
+| Stage | `hybrid` p50 (ms) | `hybrid` p95 (ms) | `hybrid+rerank` p50 (ms) | `hybrid+rerank` p95 (ms) |
+|---|---:|---:|---:|---:|
+| `encode` | `20.172` | `21.749` | `19.364` | `21.498` |
+| `retrieve` | `11.924` | `33.053` | `7.110` | `21.340` |
+| `rerank` | `0.000` | `0.000` | `392.949` | `566.103` |
+| `upsert` | `9.069` | `18.764` | `10.439` | `14.949` |
+| `total` | `49.139` | `67.287` | `434.779` | `614.824` |
+
+Resource measurements across the `200`-event replay runs:
+- **`hybrid`:** `45.57s` wall clock, `4.93 GiB` (`5,168,988` KB) max RSS, `2,316 MiB` (~`2.26 GiB`) peak VRAM.
+- **`hybrid+rerank` (`bge-reranker-v2-m3` fp16, depth `50`):** `2m04.24s` wall clock, `6.92 GiB` (`7,253,432` KB) max RSS, `5,253 MiB` (~`5.13 GiB`) peak VRAM.
+
+## 9. Reproducibility, Software Verification, and Threats to Validity
 
 ### Reproducibility Checklist
 
-- Lockfile: `uv.lock` pinned (`Python >= 3.12`, `qdrant-client >= 1.20.0`, `fastembed >= 0.9.1`, `flagembedding >= 1.4.2`).
+- Lockfile: `uv.lock` pinned (`Python >= 3.12`, `qdrant-client >= 1.20.0`, `fastembed >= 0.9.1`, `flagembedding >= 1.4.2`, `fastapi >= 0.115.0`, `uvicorn >= 0.34.0`; GPU replay measured with PyTorch `2.15.0+cu132`, CUDA `13.2`).
 - Qdrant server: `qdrant/qdrant:v1.20.2`.
 - Models: `BAAI/bge-m3` (`fp16`), `BAAI/bge-reranker-v2-m3` (`fp16`), `Qdrant/bm25`.
 - Determinism: dataset builder sorts records deterministically; `semtriage.ablation --load-runs` rejects any candidate with `published_us > query.published_us` and refuses mismatched event snapshots.
-- Software verification: `766` pytest tests pass under `uv run --group retrieval pytest` (`703` passed, `3` skipped under core-only `uv run pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
+- Software verification: `819` pytest tests pass under `uv run --group serve pytest` (`806` passed, `1` skipped under `uv run --isolated --group retrieval pytest`; `710` passed, `16` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
 
 ### Threats to Validity
 
@@ -165,4 +192,4 @@ Measured on an RTX 5070 12 GB GPU host against local `qdrant/qdrant:v1.20.2` (`1
 | CWE circularity in `hybrid+cwe` | Construct | Inflates graded `nDCG@10` (`0.932`) because qrels also use CWE | Score graded relevance without CWE overlap or evaluate human labels |
 | Missing confidence intervals | Statistical | Small differences (`bm25` `0.778` vs `hybrid` `0.773` R@1 on `532` queries) may not be significant | Add paired bootstrap CIs on `532` and `4,014` query sets |
 | Single 3-month snapshot | External | NVD backlog, CNA phrasing, and GHSA cadence shift over time | Re-evaluate on a fresh window |
-| Batch ablation runtime vs online SLA | External | Batch metrics do not measure live p50/p95 query or upsert latency | Phase 3 serving latency benchmark (Issue #24) |
+| Batch ablation runtime vs online SLA | External | Phase 3 measured single-client chronological replay latency (`49.1 ms` p50 `hybrid`), while concurrent load and network latency remain unmeasured | Benchmark concurrent FastAPI throughput under realistic request mixes |
