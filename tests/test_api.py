@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 from collections.abc import Sequence
@@ -5,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -15,6 +17,7 @@ from qdrant_client import QdrantClient  # noqa: E402
 
 import semtriage.api as api_mod  # noqa: E402
 from semtriage.api import create_app, main  # noqa: E402
+from semtriage.diagnose import OllamaConfig  # noqa: E402
 from semtriage.embed import HashingEmbedder  # noqa: E402
 from semtriage.index import IndexMeta, ensure_collection, upsert_events  # noqa: E402
 from semtriage.models import Event, Source  # noqa: E402
@@ -169,6 +172,195 @@ def test_triage_requires_valid_api_key() -> None:
         assert http.post("/triage", json=body, headers={"X-API-Key": "wrong"}).status_code == 401
         ok = http.post("/triage", json=body, headers={"X-API-Key": "secret-123"})
     assert ok.status_code == 200
+
+
+def test_diagnose_requires_valid_api_key() -> None:
+    when = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
+    query = make_event(Source.GHSA, "GHSA-aaaa-bbbb-cccc", when, text="Advisory text")
+    embedder = HashingEmbedder(dim=16)
+    client = seed_index([], embedder)
+    app = create_app(
+        client=client,
+        embedder=embedder,
+        sparse=fake_sparse,
+        api_key="secret",
+        ollama_config=OllamaConfig(),
+    )
+    with TestClient(app) as http:
+        assert http.post("/diagnose", json={"event": _event_payload(query)}).status_code == 401
+        assert (
+            http.post(
+                "/diagnose", json={"event": _event_payload(query)}, headers={"X-API-Key": "secret"}
+            ).status_code
+            == 200
+        )
+
+
+def test_diagnose_rejects_triage_only_options_and_invalid_bounds() -> None:
+    when = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
+    query = make_event(Source.GHSA, "GHSA-aaaa-bbbb-cccc", when, text="Advisory text")
+    empty_query = make_event(Source.GHSA, "GHSA-aaaa-bbbb-dddd", when, text="   ")
+    embedder = HashingEmbedder(dim=16)
+    client = seed_index([], embedder)
+    app = create_app(client=client, embedder=embedder, sparse=fake_sparse, api_key="secret")
+    headers = {"X-API-Key": "secret"}
+    with TestClient(app) as http:
+        for field in ("upsert", "rerank", "rerank_depth"):
+            response = http.post(
+                "/diagnose",
+                headers=headers,
+                json={"event": _event_payload(query), field: True},
+            )
+            assert response.status_code == 422
+        for bad_body in (
+            {"event": _event_payload(query), "limit": 0},
+            {"event": _event_payload(query), "limit": 21},
+            {"event": _event_payload(query), "config": "unknown"},
+            {"event": _event_payload(query), "config": "m3-hybrid"},
+            {"event": _event_payload(empty_query)},
+        ):
+            assert http.post("/diagnose", headers=headers, json=bad_body).status_code == 422
+
+
+def test_diagnose_degraded_preserves_hits_and_backend_error_returns_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    when = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
+    prior = make_event(
+        Source.NVD, "CVE-2026-1001", when - timedelta(minutes=1), text="Heap overflow flaw"
+    )
+    query = make_event(Source.GHSA, "GHSA-aaaa-bbbb-cccc", when, text="Heap overflow flaw")
+    embedder = HashingEmbedder(dim=16)
+    client = seed_index([prior], embedder)
+    headers = {"X-API-Key": "secret"}
+
+    # Empty index -> no_hits without calling Ollama
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: pytest.fail("Ollama must not be called"))
+    ) as no_call_client:
+        empty_app = create_app(
+            client=seed_index([], embedder),
+            embedder=embedder,
+            sparse=fake_sparse,
+            api_key="secret",
+            ollama_http_client=no_call_client,
+        )
+        with TestClient(empty_app) as http:
+            res_empty = http.post(
+                "/diagnose", headers=headers, json={"event": _event_payload(query)}
+            )
+    assert res_empty.status_code == 200
+    assert res_empty.json()["degraded"] is True
+    assert res_empty.json()["reason"] == "no_hits"
+    assert res_empty.json()["hits"] == []
+
+    # Timeout and Ollama unavailable preserve retrieved hits
+    for handler, expected_reason in (
+        (lambda req: (_ for _ in ()).throw(httpx.ReadTimeout("slow", request=req)), "timeout"),
+        (lambda _req: httpx.Response(503, text="down"), "ollama_unavailable"),
+    ):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as ollama_client:
+            app = create_app(
+                client=client,
+                embedder=embedder,
+                sparse=fake_sparse,
+                api_key="secret",
+                ollama_http_client=ollama_client,
+            )
+            with TestClient(app) as http:
+                res = http.post("/diagnose", headers=headers, json={"event": _event_payload(query)})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["degraded"] is True
+        assert body["reason"] == expected_reason
+        assert body["diagnosis"] is None
+        assert [hit["event_id"] for hit in body["hits"]] == [prior.event_id]
+
+    # Unreachable Ollama URL does not prevent app startup or /triage
+    app_no_ollama = create_app(
+        client=client,
+        embedder=embedder,
+        sparse=fake_sparse,
+        api_key="secret",
+        ollama_config=OllamaConfig(url="http://127.0.0.1:1"),
+    )
+    with TestClient(app_no_ollama) as http:
+        triage_res = http.post("/triage", headers=headers, json={"event": _event_payload(query)})
+        assert triage_res.status_code == 200
+
+    # Qdrant failure returns 503 without leaking secrets
+    monkeypatch.setattr(
+        api_mod,
+        "query_event",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("qdrant_secret=leak")),
+    )
+    app_boom = create_app(client=client, embedder=embedder, sparse=fake_sparse, api_key="secret")
+    with TestClient(app_boom) as http:
+        res_503 = http.post("/diagnose", headers=headers, json={"event": _event_payload(query)})
+    assert res_503.status_code == 503
+    assert "leak" not in res_503.text
+
+
+def test_diagnose_keeps_hits_and_releases_lock_during_ollama() -> None:
+    when = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
+    prior = make_event(
+        Source.NVD, "CVE-2026-1001", when - timedelta(minutes=1), text="Buffer overflow advisory"
+    )
+    query = make_event(Source.GHSA, "GHSA-aaaa-bbbb-cccc", when, text="Buffer overflow advisory")
+    entered = threading.Event()
+    release = threading.Event()
+    content = json.dumps(
+        {
+            "summary": "summary",
+            "likely_cause": "cause",
+            "severity": "HIGH",
+            "recommended_actions": [],
+            "confidence": "high",
+            "citations": [1],
+        }
+    )
+
+    def ollama(_request: httpx.Request) -> httpx.Response:
+        entered.set()
+        assert release.wait(5)
+        return httpx.Response(200, json={"message": {"content": content}})
+
+    ollama_client = httpx.Client(transport=httpx.MockTransport(ollama))
+    embedder = HashingEmbedder(dim=16)
+    client = seed_index([prior], embedder)
+    app = create_app(
+        client=client,
+        embedder=embedder,
+        sparse=fake_sparse,
+        api_key="secret",
+        ollama_config=OllamaConfig(),
+        ollama_http_client=ollama_client,
+    )
+    headers = {"X-API-Key": "secret"}
+    body = {"event": _event_payload(query)}
+    try:
+        with TestClient(app) as http, ThreadPoolExecutor(max_workers=2) as pool:
+            diagnosis = pool.submit(http.post, "/diagnose", headers=headers, json=body)
+            assert entered.wait(2)
+            triage_done = threading.Event()
+
+            def triage() -> None:
+                response = http.post("/triage", headers=headers, json=body)
+                assert response.status_code == 200
+                triage_done.set()
+
+            triage_future = pool.submit(triage)
+            assert triage_done.wait(2), "triage blocked behind Ollama diagnosis"
+            triage_future.result()
+            release.set()
+            response = diagnosis.result(timeout=5)
+        assert response.status_code == 200
+        assert response.json()["hits"][0]["event_id"] == prior.event_id
+        assert response.json()["diagnosis"]["citations"] == [prior.event_id]
+        assert set(response.json()["timings"]) == {"retrieve_ms", "diagnose_ms", "total_ms"}
+    finally:
+        release.set()
+        ollama_client.close()
 
 
 def test_triage_happy_path_upsert_and_rerank() -> None:
