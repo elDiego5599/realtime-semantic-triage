@@ -24,6 +24,11 @@ retrieval = [
     "fastembed>=0.9.1",
     "qdrant-client>=1.20.0",
 ]
+serve = [
+    { include-group = "retrieval" },
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/semtriage"]
@@ -40,3 +45,5 @@ lint = { select = ["E", "F", "I", "UP", "B"], isort = { known-first-party = ["se
 [project.scripts]
 semtriage-backfill = "semtriage.backfill:cli"
 semtriage-dataset = "semtriage.dataset:cli"
+semtriage-api = "semtriage.api:cli"
+semtriage-poller = "semtriage.poller:cli"
