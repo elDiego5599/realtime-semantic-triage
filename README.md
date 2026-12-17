@@ -2,7 +2,7 @@
 
 Semantic deduplication and hybrid retrieval for security advisories across heterogeneous feeds.
 
-Security teams receive overlapping vulnerability reports from feeds that write very differently. The National Vulnerability Database (NVD) publishes short, structured paragraphs, while GitHub Security Advisories (GHSA) publish long Markdown write-ups with reproduction details and patch notes. I built this pipeline to strip shared identifiers before embedding, test semantic deduplication against naive baselines, benchmark temporal retrieval with Qdrant and cross-encoder reranking, and serve causal streaming triage over FastAPI. The repository today runs the historical backfill, dataset sanitization, Phase 1 deduplication, the 7-configuration Phase 2 retrieval ablation, and the Phase 3 serving layer (deterministic Qdrant upsert/query, causal streaming dedup, replay latency benchmark, FastAPI service, and incremental bronze-to-Qdrant poller).
+Security teams receive overlapping vulnerability reports from feeds that write very differently. The National Vulnerability Database (NVD) publishes short, structured paragraphs, while GitHub Security Advisories (GHSA) publish long Markdown write-ups with reproduction details and patch notes. I built this pipeline to strip shared identifiers before embedding, test semantic deduplication against naive baselines, benchmark temporal retrieval with Qdrant and cross-encoder reranking, serve causal streaming triage over FastAPI, and generate citation-verified local diagnoses with Ollama. The repository today runs the historical backfill, dataset sanitization, Phase 1 deduplication, the 7-configuration Phase 2 retrieval ablation, the Phase 3 serving layer (deterministic Qdrant upsert/query, causal streaming dedup, replay latency benchmark, FastAPI service, and incremental bronze-to-Qdrant poller), and the Phase 4 local LLM diagnosis path (`POST /diagnose` and deterministic `semtriage.diagnose_eval`).
 
 ## Status
 
@@ -12,8 +12,8 @@ Security teams receive overlapping vulnerability reports from feeds that write v
 | Phase 1 deduplication | Evaluated | `bge-m3` fp16 + `mutual-best` vs `single-link` and `hashing-256` baselines across 3 text modes |
 | Phase 2 retrieval + rerank | Evaluated | All 7 configs (`dense`, `bm25`, `hybrid`, `hybrid+cwe`, `m3-sparse`, `m3-hybrid`, `hybrid+rerank`) on Qdrant |
 | Phase 3 live serving path | Implemented & evaluated | Deterministic UUIDv5 Qdrant serving (`semtriage.serve`), causal streaming dedup (`0.909` test pairwise F1), GPU replay latency benchmark (`49.1 ms` p50 `hybrid`), FastAPI service (`semtriage-api`), incremental poller (`semtriage-poller`) |
-| Software checks | Passing | `819` passed (`uv run --group serve pytest`), `806` passed / `1` skipped (`uv run --isolated --group retrieval pytest`), `710` passed / `16` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
-| Phase 4 local LLM diagnosis | Planned | Local Ollama 8B diagnosis with verifiable citations and optional UI |
+| Software checks | Passing | `848` passed (`uv run --group serve pytest`), `831` passed / `1` skipped (`uv run --isolated --group retrieval pytest`), `735` passed / `16` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
+| Phase 4 local LLM diagnosis | Implemented & evaluated | Local Ollama `qwen3:8b` diagnosis (`semtriage.diagnose`), read-only `POST /diagnose`, deterministic `semtriage.diagnose_eval` (`100.0%` schema valid, `1.58 s` warm p50, `8.96 GiB` peak VRAM) |
 
 ## Verified Results at a Glance
 
@@ -31,6 +31,7 @@ Denominator rule: Phase 1 holdout metrics cover all `13,882` test-split events; 
 | Phase 3 causal dedup (`greedy unclaimed-once`, `bge-m3` fp16, `t=0.72`) | `0.909` test pairwise F1 (`0.935` P / `0.885` R, `0.997` B3 F1) | `13,882` test events (`-0.015` vs offline `mutual-best`); `0.880` on full `46,741` stream |
 | Phase 3 replay latency (`hybrid`, default) | `49.1 ms` p50 / `67.3 ms` p95 (`2,316 MiB` peak VRAM) | RTX 5070 12 GB, `32,859` seed events, `200` replayed, `5` warmup, `upsert=True`; offline replay baseline, not a production SLA |
 | Phase 3 replay latency (`hybrid+rerank`, depth 50) | `434.8 ms` p50 / `614.8 ms` p95 (`5,253 MiB` peak VRAM) | `rerank` adds `392.9 ms` p50 / `566.1 ms` p95 (~8.8x slower total p50) |
+| Phase 4 local diagnosis (`hybrid` + Ollama `qwen3:8b`) | `100.0%` schema valid (`200/200`), `0.5%` degraded (`1/200`), `1.58 s` warm p50 / `2.01 s` p95 (`9,173 MiB` peak VRAM) | `200` chronological test events, RTX 5070 12 GB, `52.0 ms` retrieval-only p50, `0/0` CVE-sharing grounding pairs in slice |
 
 See [docs/evaluation.md](docs/evaluation.md) for full methodology, data accounting, negative results, and threats to validity.
 
@@ -47,8 +48,9 @@ See [docs/evaluation.md](docs/evaluation.md) for full methodology, data accounti
 | `python -m semtriage.sparse_cache` | Encode and save BGE-M3 lexical sparse weights aligned with an event order | Sparse `.npz` cache |
 | `python -m semtriage.rerank` | Score top-k saved retrieval runs with `BAAI/bge-reranker-v2-m3` | Reranked runs JSON |
 | `python -m semtriage.replay` (`dedup` / `latency`) | Evaluate causal streaming dedup and benchmark chronological Qdrant replay p50/p95 stage latencies | Markdown table |
-| `semtriage-api` (`semtriage.api:cli`) | FastAPI HTTP triage service (`GET /healthz`, API-key authenticated `POST /triage`) | JSON triage hits and stage timings |
+| `semtriage-api` (`semtriage.api:cli`) | FastAPI HTTP triage and diagnosis service (`GET /healthz`, API-key authenticated `POST /triage` and read-only `POST /diagnose` with fail-closed citations) | JSON triage hits, diagnosis, and stage timings |
 | `semtriage-poller` (`semtriage.poller:cli`) | Incremental NVD + reviewed GHSA poller into bronze JSONL and Qdrant (`--once` or loop) | Updated bronze, Qdrant index, and watermark JSON |
+| `python -m semtriage.diagnose_eval` | Evaluate local Ollama diagnosis (`qwen3:8b`) over chronological test events with optional `/triage` check | Markdown evaluation report |
 
 Note: `python -m semtriage.baseline` defaults to `--embedder hashing` and `--rule single-link` for dependency-free smoke checks. Headline Phase 1 numbers use `--embedder bge-m3 --fp16 --rule mutual-best --text-mode truncate --max-chars 1000`.
 
@@ -80,6 +82,7 @@ flowchart LR
     Poller --> Bronze
     Poller -->|UUIDv5 upsert / delete| Qdrant
     API["semtriage-api (FastAPI)"] -->|semtriage.serve| Qdrant
+    API -->|POST /diagnose| Ollama["Ollama (qwen3:8b)"]
 ```
 
 Retrieval queries filter Qdrant payloads using integer microsecond timestamps (`published_us <= query`) and exclude the query point ID. `hybrid+cwe` adds a `cwe_ids` match filter only when the query advisory carries CWE labels.
@@ -89,6 +92,7 @@ Stack from [pyproject.toml](pyproject.toml):
 - Optional `[embed]`: `flagembedding` (`BAAI/bge-m3`, `BAAI/bge-reranker-v2-m3`)
 - Optional `[retrieval]`: `fastembed` (`Qdrant/bm25`), `qdrant-client` (tested against Qdrant `v1.20.2`)
 - Optional `[serve]`: `fastapi`, `uvicorn` (includes `[retrieval]`)
+- Local LLM (Phase 4): Ollama (`127.0.0.1:11434`, tested with `qwen3:8b`, pure `httpx` client)
 - Checks: `pytest`, `ruff`
 - Source-selection rationale: [docs/adr/0001-data-source.md](docs/adr/0001-data-source.md)
 
@@ -106,6 +110,7 @@ Stack from [pyproject.toml](pyproject.toml):
 | Latest-version selection per `source_id` | Reconstructing historical as-of-time revisions | Deterministic build with one clean record per advisory | Post-publication edits can appear in text even when `published` is older |
 | Causal `greedy unclaimed-once` | Offline `mutual-best` | Single-pass online linking without future lookahead reaches `0.909` vs `0.924` test pairwise F1 (`-0.015`) | Cannot revise earlier match choices as later events arrive |
 | Incremental poller + FastAPI | Kafka / message broker | Simple local operations with append-only bronze JSONL, atomic watermark JSON, and deterministic UUIDv5 Qdrant upserts/deletes | Single-node throughput ceiling |
+| Read-only `POST /diagnose` via local Ollama with fail-closed citations | External LLM API or allowing upsert/rerank inside `/diagnose` | Avoids per-token API fees, fits inside `8.96 GiB` combined VRAM co-residency, releases service lock before LLM calls, and rejects ungrounded or out-of-range citations | Requires local GPU hardware/power (`32.9 s` cold start, `1.58 s` warm p50) |
 
 ## Benchmarks & Evaluation
 
@@ -155,6 +160,25 @@ Replay stage latency measured on RTX 5070 12 GB (`sm_120`, PyTorch `2.15.0+cu132
 | `total` | `49.139` | `67.287` | `434.779` | `614.824` |
 
 Resource usage across the `200`-event replay: `hybrid` finished in `45.57s` (`4.93 GiB` max RSS, `2,316 MiB` peak VRAM), while `hybrid+rerank` (`bge-reranker-v2-m3` fp16, depth `50`) took `2m04.24s` (`6.92 GiB` max RSS, `5,253 MiB` peak VRAM).
+
+### Phase 4: Local LLM Diagnosis (Ollama `qwen3:8b`)
+
+Evaluated `semtriage.diagnose_eval` (`hybrid`, `BAAI/bge-m3` fp16, `Qdrant/bm25`, `truncate:1000`) against a temporary `46,741`-event Qdrant `v1.20.2` collection (`IndexMeta` + stored `text`) and local Ollama `qwen3:8b` (`think=False`, `temperature=0`, `num_ctx=8192`, `num_predict=512`, `timeout=60s`) on RTX 5070 12 GB over the first `200` chronological `test` events (`--triage-check 20`).
+
+| Metric | Measured Result | Notes |
+|---|---:|---|
+| Events / Ollama calls | `200` / `200` | `0` no-hits (`0.0%`) |
+| JSON/schema valid | `200` (`100.0%`) | Strict Pydantic schema + `<think>`/fence stripping |
+| Degraded | `1` (`0.5%`) | `invalid_citation=1`; `0` out-of-range citations (`post-filter=0`) |
+| Grounding CVE share | `0/0` (`0.0%`) | First `200` chronological `test` events had `0` prior CVE-sharing hits |
+| Cold diagnose / total | `32.91 s` / `32.94 s` | First-call model load (`32,909 ms` / `32,938 ms`) |
+| Warm retrieve p50 / p95 | `32.8 ms` / `44.2 ms` | `32.837` / `44.231` ms |
+| Warm diagnose p50 / p95 | `1.55 s` / `1.97 s` | `1,553.075` / `1,971.704` ms |
+| Warm total p50 / p95 | `1.58 s` / `2.01 s` | `1,583.745` / `2,008.615` ms |
+| Retrieval-only p50 (`--triage-check 20`) | `52.0 ms` | `52.012 ms` vs `49.139 ms` Phase 3 baseline without Ollama |
+| Wall clock / Max RSS / Peak VRAM | `6m07.65s` / `4.60 GiB` / `9,173 MiB` | ~`8.96 GiB` combined GPU memory (within 12 GB budget) |
+
+The single degraded event (`0.5%`) failed closed because the model returned `citations: []` rather than inventing an out-of-range index (`0` raw invalid citation events). Because only `532` of `13,882` test events (`3.8%`) repeat a prior CVE, the first `200` chronological test events contained `0` CVE-sharing candidate pairs (`0/0` grounding denominator).
 
 ## Quickstart
 
@@ -234,6 +258,20 @@ uv run --group retrieval --group embed python -m semtriage.replay latency \
 
 uv run --group serve --group embed semtriage-poller --once --qdrant-url http://127.0.0.1:6333
 SEMTRIAGE_API_KEY=... QDRANT_URL=http://127.0.0.1:6333 uv run --group serve --group embed semtriage-api
+
+# 6. Phase 4 local Ollama diagnosis evaluation and API diagnosis
+ollama pull qwen3:8b
+uv run --group retrieval --group embed python -m semtriage.diagnose_eval \
+  --events data/dataset/events.jsonl \
+  --split test --max-events 200 --config hybrid \
+  --embedder bge-m3 --fp16 \
+  --qdrant-url http://127.0.0.1:6333 --collection events \
+  --ollama-url http://127.0.0.1:11434 --ollama-model qwen3:8b \
+  --triage-check 20 --out data/dataset/diagnose-eval-qwen3-8b.txt
+
+SEMTRIAGE_API_KEY=... QDRANT_URL=http://127.0.0.1:6333 \
+  OLLAMA_URL=http://127.0.0.1:11434 OLLAMA_MODEL=qwen3:8b \
+  uv run --group serve --group embed semtriage-api
 ```
 
 Note: live API results shift over time as advisories are modified or newly reviewed after `2026-10-31`.
@@ -250,4 +288,4 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run --group serve pytest` passes all `819` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `806` with `1` skipped `fastapi` module, and `uv run --isolated pytest` passes `710` with `16` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
+`uv run --group serve pytest` passes all `848` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `831` with `1` skipped `fastapi` module, and `uv run --isolated pytest` passes `735` with `16` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
