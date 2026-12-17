@@ -4,6 +4,85 @@ Semantic deduplication and hybrid retrieval for security advisories across heter
 
 Security teams receive overlapping vulnerability reports from feeds that write very differently. The National Vulnerability Database (NVD) publishes short, structured paragraphs, while GitHub Security Advisories (GHSA) publish long Markdown write-ups with reproduction details and patch notes. I built this pipeline to strip shared identifiers before embedding, test semantic deduplication against naive baselines, benchmark temporal retrieval with Qdrant and cross-encoder reranking, serve causal streaming triage over FastAPI, and generate citation-verified local diagnoses with Ollama. The repository today runs the historical backfill, dataset sanitization, Phase 1 deduplication, the 7-configuration Phase 2 retrieval ablation, the Phase 3 serving layer (deterministic Qdrant upsert/query, causal streaming dedup, replay latency benchmark, FastAPI service, and incremental bronze-to-Qdrant poller), and the Phase 4 local LLM diagnosis path (`POST /diagnose` and deterministic `semtriage.diagnose_eval`).
 
+## Live Example (Input -> Output)
+
+Real `POST /diagnose` capture from the `532`-event GPU evaluation (`hybrid` retrieval with `BAAI/bge-m3` fp16 + `Qdrant/bm25` over `46,741` events, plus local Ollama `qwen3:8b`). `cve_ids` are carried only as evaluation metadata (stripped from text before embedding), and returned citations are fail-closed against retrieved hit IDs.
+
+**Request (`ghsa:GHSA-6wfj-92cw-88vg`):**
+
+```json
+{
+  "event": {
+    "event_id": "ghsa:GHSA-6wfj-92cw-88vg",
+    "source": "ghsa",
+    "source_id": "GHSA-6wfj-92cw-88vg",
+    "published": "2026-10-14T15:32:27Z",
+    "modified": "2026-10-27T16:09:36Z",
+    "text": "git-diff: OS command injection vulnerability via crafted strings to the gitDiff API\n\ngit-diff before 2.0.7 contains an OS command injection vulnerability that allows attackers to execute shell commands by supplying crafted strings to the gitDiff API. Attackers who control a diffed document string can embed $(cmd) or backtick substitutions that shelljs.exec evaluates, running commands with Node.js process privileges.",
+    "cve_ids": [
+      "CVE-2026-110634"
+    ],
+    "cwe_ids": [
+      "CWE-78"
+    ],
+    "ecosystems": [
+      "npm"
+    ],
+    "packages": [
+      "git-diff"
+    ],
+    "products": [
+      "git-diff"
+    ],
+    "cna": null,
+    "severity": "CRITICAL"
+  },
+  "config": "hybrid",
+  "limit": 10
+}
+```
+
+**Response (`hits` trimmed to top 2 of 10 returned candidates for readability):**
+
+```json
+{
+  "event_id": "ghsa:GHSA-6wfj-92cw-88vg",
+  "hits": [
+    {
+      "event_id": "nvd:CVE-2026-110634",
+      "score": 1.0,
+      "text": "git-diff before 2.0.7 contains an OS command injection vulnerability that allows attackers to execute shell commands by supplying crafted strings to the gitDiff API. Attackers who control a diffed document string can embed $(cmd) or backtick substitutions that shelljs.exec evaluates, running commands with Node.js process privileges."
+    },
+    {
+      "event_id": "nvd:CVE-2026-110640",
+      "score": 0.45833334,
+      "text": "Whisper-node through 1.1.1 contains an OS command injection vulnerability that allows attackers to execute commands by supplying crafted filePath or whisperOptions.language values to whisper(). Attackers can inject shell metacharacters or $() substitution into the command string built by createCppCommand() and run via shelljs exec() to execute commands with Node.js process privileges."
+    }
+  ],
+  "diagnosis": {
+    "summary": "git-diff before 2.0.7 has an OS command injection vulnerability via crafted strings to the gitDiff API.",
+    "likely_cause": "The gitDiff API does not properly sanitize input strings, allowing attackers to inject shell commands via $(cmd) or backtick substitutions.",
+    "severity": "HIGH",
+    "recommended_actions": [
+      "Upgrade git-diff to version 2.0.7 or later.",
+      "Validate and sanitize all user-provided inputs to the gitDiff API."
+    ],
+    "confidence": "high",
+    "citations": [
+      "nvd:CVE-2026-110634"
+    ]
+  },
+  "degraded": false,
+  "reason": null,
+  "model": "qwen3:8b",
+  "timings": {
+    "retrieve_ms": 56.530048,
+    "diagnose_ms": 1474.6717200014245,
+    "total_ms": 1531.2017680014246
+  }
+}
+```
+
 ## Status
 
 | Area | State | Notes |
@@ -12,8 +91,8 @@ Security teams receive overlapping vulnerability reports from feeds that write v
 | Phase 1 deduplication | Evaluated | `bge-m3` fp16 + `mutual-best` vs `single-link` and `hashing-256` baselines across 3 text modes |
 | Phase 2 retrieval + rerank | Evaluated | All 7 configs (`dense`, `bm25`, `hybrid`, `hybrid+cwe`, `m3-sparse`, `m3-hybrid`, `hybrid+rerank`) on Qdrant |
 | Phase 3 live serving path | Implemented & evaluated | Deterministic UUIDv5 Qdrant serving (`semtriage.serve`), causal streaming dedup (`0.909` test pairwise F1), GPU replay latency benchmark (`49.1 ms` p50 `hybrid`), FastAPI service (`semtriage-api`), incremental poller (`semtriage-poller`) |
-| Software checks | Passing | `848` passed (`uv run --group serve pytest`), `831` passed / `1` skipped (`uv run --isolated --group retrieval pytest`), `735` passed / `16` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
-| Phase 4 local LLM diagnosis | Implemented & evaluated | Local Ollama `qwen3:8b` diagnosis (`semtriage.diagnose`), read-only `POST /diagnose`, deterministic `semtriage.diagnose_eval` (`100.0%` schema valid, `1.58 s` warm p50, `8.96 GiB` peak VRAM) |
+| Software checks | Passing | `850` passed (`uv run --group serve pytest`), `833` passed / `1` skipped (`uv run --isolated --group retrieval pytest`), `737` passed / `16` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
+| Phase 4 local LLM diagnosis | Implemented & evaluated | Local Ollama `qwen3:8b` diagnosis (`semtriage.diagnose`), read-only `POST /diagnose`, deterministic `semtriage.diagnose_eval` (`100.0%` schema valid, `483/483` (`100.0%`) CVE-overlap grounding, `1.58 s` / `1.81 s` warm p50, `8.98 GiB` peak VRAM) |
 
 ## Verified Results at a Glance
 
@@ -32,6 +111,7 @@ Denominator rule: Phase 1 holdout metrics cover all `13,882` test-split events; 
 | Phase 3 replay latency (`hybrid`, default) | `49.1 ms` p50 / `67.3 ms` p95 (`2,316 MiB` peak VRAM) | RTX 5070 12 GB, `32,859` seed events, `200` replayed, `5` warmup, `upsert=True`; offline replay baseline, not a production SLA |
 | Phase 3 replay latency (`hybrid+rerank`, depth 50) | `434.8 ms` p50 / `614.8 ms` p95 (`5,253 MiB` peak VRAM) | `rerank` adds `392.9 ms` p50 / `566.1 ms` p95 (~8.8x slower total p50) |
 | Phase 4 local diagnosis (`hybrid` + Ollama `qwen3:8b`) | `100.0%` schema valid (`200/200`), `0.5%` degraded (`1/200`), `1.58 s` warm p50 / `2.01 s` p95 (`9,173 MiB` peak VRAM) | `200` chronological test events, RTX 5070 12 GB, `52.0 ms` retrieval-only p50, `0/0` CVE-sharing grounding pairs in slice |
+| Phase 4 CVE-overlap grounding (`hybrid` + Ollama `qwen3:8b`) | `100.0%` schema valid (`532/532`), `0.0%` degraded, `483/483` (`100.0%`) grounding CVE share, `1.81 s` warm p50 / `2.20 s` p95 (`9,193 MiB` peak VRAM) | All `532` test events with a causal prior CVE-sharing candidate (`483/532` = `90.8%` surfaced in top-10) |
 
 See [docs/evaluation.md](docs/evaluation.md) for full methodology, data accounting, negative results, and threats to validity.
 
@@ -163,22 +243,23 @@ Resource usage across the `200`-event replay: `hybrid` finished in `45.57s` (`4.
 
 ### Phase 4: Local LLM Diagnosis (Ollama `qwen3:8b`)
 
-Evaluated `semtriage.diagnose_eval` (`hybrid`, `BAAI/bge-m3` fp16, `Qdrant/bm25`, `truncate:1000`) against a temporary `46,741`-event Qdrant `v1.20.2` collection (`IndexMeta` + stored `text`) and local Ollama `qwen3:8b` (`think=False`, `temperature=0`, `num_ctx=8192`, `num_predict=512`, `timeout=60s`) on RTX 5070 12 GB over the first `200` chronological `test` events (`--triage-check 20`).
+Evaluated `semtriage.diagnose_eval` (`hybrid`, `BAAI/bge-m3` fp16, `Qdrant/bm25`, `truncate:1000`) against a temporary `46,741`-event Qdrant `v1.20.2` collection (`IndexMeta` + stored `text`) and local Ollama `qwen3:8b` (`think=False`, `temperature=0`, `num_ctx=8192`, `num_predict=512`, `timeout=60s`) on RTX 5070 12 GB across two deterministic `test`-split slices: the first `200` chronological events (`--triage-check 20`) and all `532` `test` events that have a causal prior CVE-sharing candidate (`--cve-overlap-only`).
 
-| Metric | Measured Result | Notes |
-|---|---:|---|
-| Events / Ollama calls | `200` / `200` | `0` no-hits (`0.0%`) |
-| JSON/schema valid | `200` (`100.0%`) | Strict Pydantic schema + `<think>`/fence stripping |
-| Degraded | `1` (`0.5%`) | `invalid_citation=1`; `0` out-of-range citations (`post-filter=0`) |
-| Grounding CVE share | `0/0` (`0.0%`) | First `200` chronological `test` events had `0` prior CVE-sharing hits |
-| Cold diagnose / total | `32.91 s` / `32.94 s` | First-call model load (`32,909 ms` / `32,938 ms`) |
-| Warm retrieve p50 / p95 | `32.8 ms` / `44.2 ms` | `32.837` / `44.231` ms |
-| Warm diagnose p50 / p95 | `1.55 s` / `1.97 s` | `1,553.075` / `1,971.704` ms |
-| Warm total p50 / p95 | `1.58 s` / `2.01 s` | `1,583.745` / `2,008.615` ms |
-| Retrieval-only p50 (`--triage-check 20`) | `52.0 ms` | `52.012 ms` vs `49.139 ms` Phase 3 baseline without Ollama |
-| Wall clock / Max RSS / Peak VRAM | `6m07.65s` / `4.60 GiB` / `9,173 MiB` | ~`8.96 GiB` combined GPU memory (within 12 GB budget) |
+| Metric | Chronological Prefix (`N=200`) | CVE-Overlap Slice (`N=532`) | Notes |
+|---|---:|---:|---|
+| Events / Ollama calls | `200` / `200` | `532` / `532` | `0` (`0.0%`) `no_hits` in both runs |
+| JSON/schema valid | `200` (`100.0%`) | `532` (`100.0%`) | Strict Pydantic schema + `<think>`/fence stripping |
+| Degraded | `1` (`0.5%`) | `0` (`0.0%`) | `N=200` had `invalid_citation=1`; `N=532` had `none` |
+| Raw / post-filter invalid citations | `0` / `0` | `0` / `0` | All citations verified against retrieved hit IDs |
+| Grounding CVE share | `0/0` (`0.0%`) | `483/483` (`100.0%`) | Top-10 surfaced CVE match in `483/532` (`90.8%`) |
+| Cold diagnose / total | `32.91 s` / `32.94 s` | `5.19 s` / `6.33 s` | `N=200` included initial model load (`32,909 ms` / `32,938 ms`) |
+| Warm retrieve p50 / p95 | `32.8 ms` / `44.2 ms` | `33.9 ms` / `46.7 ms` | `32.837` / `44.231` ms vs `33.905` / `46.706` ms |
+| Warm diagnose p50 / p95 | `1.55 s` / `1.97 s` | `1.78 s` / `2.17 s` | `1,553.075` / `1,971.704` ms vs `1,777.141` / `2,168.610` ms |
+| Warm total p50 / p95 | `1.58 s` / `2.01 s` | `1.81 s` / `2.20 s` | `1,583.745` / `2,008.615` ms vs `1,814.343` / `2,202.805` ms |
+| Retrieval-only p50 (`--triage-check 20`) | `52.0 ms` | `n/a` | `52.012 ms` vs `49.139 ms` Phase 3 baseline without Ollama |
+| Wall clock / Max RSS / Peak VRAM | `6m07.65s` / `4.60 GiB` / `9,173 MiB` | `16m25.64s` / `4.60 GiB` / `9,193 MiB` | ~`8.96 GiB` / `8.98 GiB` combined GPU memory (within 12 GB budget) |
 
-The single degraded event (`0.5%`) failed closed because the model returned `citations: []` rather than inventing an out-of-range index (`0` raw invalid citation events). Because only `532` of `13,882` test events (`3.8%`) repeat a prior CVE, the first `200` chronological test events contained `0` CVE-sharing candidate pairs (`0/0` grounding denominator).
+In the chronological `200`-event prefix, the single degraded event (`0.5%`) failed closed because the model returned `citations: []` rather than inventing an out-of-range index, and `0/200` queries repeated a prior CVE (`0/0` grounding denominator). In the `532`-event CVE-overlap slice (all `test` events with an earlier corpus event sharing a CVE), `hybrid` retrieval surfaced a CVE-sharing hit in the top-10 for `483/532` (`90.8%`, matching Phase 2 `hybrid` R@10 `0.908`), and `qwen3:8b` cited a CVE-sharing hit in `483/483` (`100.0%`) of those events with `0` degraded responses.
 
 ## Quickstart
 
@@ -269,6 +350,15 @@ uv run --group retrieval --group embed python -m semtriage.diagnose_eval \
   --ollama-url http://127.0.0.1:11434 --ollama-model qwen3:8b \
   --triage-check 20 --out data/dataset/diagnose-eval-qwen3-8b.txt
 
+uv run --group retrieval --group embed python -m semtriage.diagnose_eval \
+  --events data/dataset/events.jsonl \
+  --split test --max-events 600 --cve-overlap-only --config hybrid \
+  --embedder bge-m3 --fp16 \
+  --qdrant-url http://127.0.0.1:6333 --collection events \
+  --ollama-url http://127.0.0.1:11434 --ollama-model qwen3:8b \
+  --save-sample data/dataset/diagnose-sample-ghsa.json \
+  --out data/dataset/diagnose-eval-cve-overlap-532.txt
+
 SEMTRIAGE_API_KEY=... QDRANT_URL=http://127.0.0.1:6333 \
   OLLAMA_URL=http://127.0.0.1:11434 OLLAMA_MODEL=qwen3:8b \
   uv run --group serve --group embed semtriage-api
@@ -288,4 +378,4 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run --group serve pytest` passes all `848` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `831` with `1` skipped `fastapi` module, and `uv run --isolated pytest` passes `735` with `16` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
+`uv run --group serve pytest` passes all `850` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `833` with `1` skipped `fastapi` module, and `uv run --isolated pytest` passes `737` with `16` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
