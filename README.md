@@ -91,7 +91,7 @@ Real `POST /diagnose` capture from the `532`-event GPU evaluation (`hybrid` retr
 | Phase 1 deduplication | Evaluated | `bge-m3` fp16 + `mutual-best` vs `single-link` and `hashing-256` baselines across 3 text modes |
 | Phase 2 retrieval + rerank | Evaluated | All 7 configs (`dense`, `bm25`, `hybrid`, `hybrid+cwe`, `m3-sparse`, `m3-hybrid`, `hybrid+rerank`) on Qdrant |
 | Phase 3 live serving path | Implemented & evaluated | Deterministic UUIDv5 Qdrant serving (`semtriage.serve`), causal streaming dedup (`0.909` test pairwise F1), GPU replay latency benchmark (`49.1 ms` p50 `hybrid`), FastAPI service (`semtriage-api`), incremental poller (`semtriage-poller`) |
-| Software checks | Passing | `850` passed (`uv run --group serve pytest`), `833` passed / `1` skipped (`uv run --isolated --group retrieval pytest`), `737` passed / `16` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
+| Software checks | Passing | `853` passed (`uv run --group serve pytest`), `835` passed / `2` skipped (`uv run --isolated --group retrieval pytest`), `739` passed / `17` skipped core-only (`uv run --isolated pytest`), `ruff` clean |
 | Phase 4 local LLM diagnosis | Implemented & evaluated | Local Ollama `qwen3:8b` diagnosis (`semtriage.diagnose`), read-only `POST /diagnose`, deterministic `semtriage.diagnose_eval` (`100.0%` schema valid, `483/483` (`100.0%`) CVE-overlap grounding, `1.58 s` / `1.81 s` warm p50, `8.98 GiB` peak VRAM) |
 
 ## Verified Results at a Glance
@@ -263,6 +263,51 @@ In the chronological `200`-event prefix, the single degraded event (`0.5%`) fail
 
 ## Quickstart
 
+### Docker Quickstart (CPU Demo)
+
+Run Qdrant and `semtriage-api` locally with CPU-only `hashing-256` dense + `Qdrant/bm25` sparse embeddings, pre-seeded on startup with `50` sanitized public advisories from [demo/sample_events.jsonl](demo/sample_events.jsonl) (no GPU required):
+
+```bash
+docker compose up --build
+```
+
+Then open Swagger UI at `http://127.0.0.1:8000/docs`, or query `POST /triage` (default key `demo-local-key`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/triage \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: demo-local-key" \
+  -d '{
+    "event": {
+      "event_id": "ghsa:GHSA-6wfj-92cw-88vg",
+      "source": "ghsa",
+      "source_id": "GHSA-6wfj-92cw-88vg",
+      "published": "2026-10-14T15:32:27Z",
+      "modified": "2026-10-27T16:09:36Z",
+      "text": "git-diff before 2.0.7 contains an OS command injection vulnerability via crafted strings to the gitDiff API.",
+      "cve_ids": ["CVE-2026-110634"],
+      "cwe_ids": ["CWE-78"],
+      "ecosystems": ["npm"],
+      "packages": ["git-diff"],
+      "products": ["git-diff"],
+      "cna": null,
+      "severity": "CRITICAL"
+    },
+    "config": "hybrid",
+    "limit": 5
+  }'
+```
+
+To enable `POST /diagnose` against a local Ollama daemon running on your host (`qwen3:8b`), start with:
+
+```bash
+OLLAMA_URL=http://host.docker.internal:11434 docker compose up --build
+```
+
+Note: the Docker demo uses `hashing-256` + `Qdrant/bm25` for fast, dependency-light CPU startup; all benchmark retrieval and deduplication results above use `BAAI/bge-m3`.
+
+### Full Pipeline Setup (`uv`)
+
 Install core dependencies, or include optional embedding, retrieval, and serving groups:
 
 ```bash
@@ -378,4 +423,4 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run --group serve pytest` passes all `850` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `833` with `1` skipped `fastapi` module, and `uv run --isolated pytest` passes `737` with `16` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
+`uv run --group serve pytest` passes all `853` unit and integration tests (`uv run --isolated --group retrieval pytest` passes `835` with `2` skipped optional `fastapi` tests, and `uv run --isolated pytest` passes `739` with `17` skipped optional items/modules), and `ruff check` and `ruff format --check` pass cleanly.
