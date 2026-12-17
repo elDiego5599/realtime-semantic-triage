@@ -179,25 +179,27 @@ Resource measurements across the `200`-event replay runs:
 
 - **Collection and corpus:** `46,741` single-CVE events indexed via `upsert_events` (including the `IndexMeta` sentinel point and stored `payload["text"]` under `truncate:1000`) into a temporary Qdrant `v1.20.2` collection (`events_phase4`, deleted after evaluation).
 - **Retrieval & LLM stack:** `hybrid` (`BAAI/bge-m3` fp16 + `Qdrant/bm25`), opaque `[1]..[N]` prompt indices wrapping `<untrusted_query>` and `<untrusted_hit>` (capped at `600` chars), and local Ollama `qwen3:8b` (`127.0.0.1:11434`, `think=False`, `temperature=0`, `num_ctx=8192`, `num_predict=512`, `timeout=60s`, `keep_alive=10m`) on RTX 5070 12 GB (`sm_120`, PyTorch `2.15.0+cu132`, CUDA `13.2`).
-- **Query slice:** First `200` chronological `test` events ordered by `(published_us, event_id)` without pre-filtering `hits >= 1`, plus `--triage-check 20` retrieval-only calls alongside Ollama co-residency.
+- **Query slices:** First `200` chronological `test` events ordered by `(published_us, event_id)` without pre-filtering `hits >= 1` (`--triage-check 20` retrieval-only calls alongside Ollama co-residency), and all `532` `test` events with a causal prior CVE-sharing candidate (`--cve-overlap-only --max-events 600 --save-sample`).
 
-### Outcomes and Latency (`N=200` Test Events)
+### Outcomes and Latency (`N=200` Chronological Prefix vs `N=532` CVE-Overlap Slice)
 
-| Metric | Result | Notes |
-|---|---:|---|
-| Events / Ollama calls | `200` / `200` | `0` (`0.0%`) `no_hits` events |
-| JSON/schema valid | `200` (`100.0%`) | Strict Pydantic validation after `<think>`/fence stripping |
-| Degraded | `1` (`0.5%`) | Breakdown: `invalid_citation=1` (empty `citations: []`) |
-| Raw invalid citation events | `0` (`0.0%`) | `0` out-of-range or non-integer citation indices |
-| Post-filter invalid citations | `0` | All returned citation IDs verified against retrieved `hit_cve_ids_by_id` |
-| Grounding CVE share | `0/0` (`0.0%`) | First `200` chronological `test` events had `0` prior CVE-sharing hits |
-| Cold diagnose / total | `32,909.002 ms` / `32,938.382 ms` | Initial Ollama model load (`32.9 s`) |
-| Warm retrieve p50 / p95 | `32.837 ms` / `44.231 ms` | Excluding cold call |
-| Warm diagnose p50 / p95 | `1,553.075 ms` / `1,971.704 ms` | `1.55 s` / `1.97 s` |
-| Warm total p50 / p95 | `1,583.745 ms` / `2,008.615 ms` | `1.58 s` / `2.01 s` |
-| Retrieval-only p50 (`--triage-check 20`) | `52.012 ms` | Compares to `49.139 ms` Phase 3 baseline without Ollama |
+| Metric | Chronological Prefix (`N=200`) | CVE-Overlap Slice (`N=532`) | Notes |
+|---|---:|---:|---|
+| Events / Ollama calls | `200` / `200` | `532` / `532` | `0` (`0.0%`) `no_hits` events in both slices |
+| JSON/schema valid | `200` (`100.0%`) | `532` (`100.0%`) | Strict Pydantic validation after `<think>`/fence stripping |
+| Degraded | `1` (`0.5%`) | `0` (`0.0%`) | `N=200`: `invalid_citation=1` (empty `citations: []`); `N=532`: `none` |
+| Raw invalid citation events | `0` (`0.0%`) | `0` (`0.0%`) | `0` out-of-range or non-integer citation indices |
+| Post-filter invalid citations | `0` | `0` | All returned citation IDs verified against retrieved `hit_cve_ids_by_id` |
+| Grounding CVE share | `0/0` (`0.0%`) | `483/483` (`100.0%`) | Top-10 surfaced prior CVE hit in `483/532` (`90.8%`) |
+| Cold diagnose / total | `32,909.002 ms` / `32,938.382 ms` | `5,192.275 ms` / `6,332.029 ms` | `N=200` included initial Ollama model load (`32.9 s`) |
+| Warm retrieve p50 / p95 | `32.837 ms` / `44.231 ms` | `33.905 ms` / `46.706 ms` | Excluding cold call |
+| Warm diagnose p50 / p95 | `1,553.075 ms` / `1,971.704 ms` | `1,777.141 ms` / `2,168.610 ms` | `1.55 s` / `1.97 s` vs `1.78 s` / `2.17 s` |
+| Warm total p50 / p95 | `1,583.745 ms` / `2,008.615 ms` | `1,814.343 ms` / `2,202.805 ms` | `1.58 s` / `2.01 s` vs `1.81 s` / `2.20 s` |
+| Retrieval-only p50 (`--triage-check 20`) | `52.012 ms` | `n/a` | Compares to `49.139 ms` Phase 3 baseline without Ollama |
 
-Resource usage over the run: `6m07.65s` wall clock, `4.60 GiB` (`4,820,968` KB) max RSS, and `9,173 MiB` (~`8.96 GiB`) peak VRAM (`nvidia-smi`), keeping `bge-m3` and `qwen3:8b` co-resident under the 12 GB budget while keeping retrieval-only latency at `52.0 ms`. Because only `532` of `13,882` test events (`3.8%`) repeat an earlier CVE, the deterministic chronological prefix of `200` test events had `0` eligible CVE-sharing pairs; the fail-closed check triggered once (`0.5%`) when the model emitted `citations: []`.
+Resource usage:
+- **Chronological `N=200`:** `6m07.65s` wall clock, `4.60 GiB` (`4,820,968` KB) max RSS, and `9,173 MiB` (~`8.96 GiB`) peak VRAM (`nvidia-smi`), keeping `bge-m3` and `qwen3:8b` co-resident under the 12 GB budget while keeping retrieval-only latency at `52.0 ms`. Because only `532` of `13,882` test events (`3.8%`) repeat an earlier CVE, the deterministic chronological prefix of `200` test events had `0` eligible CVE-sharing pairs; the fail-closed check triggered once (`0.5%`) when the model emitted `citations: []`.
+- **CVE-overlap `N=532`:** `16m25.64s` wall clock, `4.60 GiB` (`4,823,748` KB) max RSS, and `9,193 MiB` (~`8.98 GiB`) peak VRAM (`nvidia-smi`). Retrieval surfaced a prior CVE-sharing candidate in the top-10 for `483/532` queries (`90.8%`, consistent with Phase 2 `hybrid` R@10 `0.908`), and `qwen3:8b` cited a CVE-sharing candidate in `483/483` (`100.0%`) of those queries with `0` degraded responses. Representative real `POST /diagnose` capture: `ghsa:GHSA-6wfj-92cw-88vg` (`git-diff` OS command injection) retrieved `nvd:CVE-2026-110634` at rank 1 (score `1.0`) and cited `["nvd:CVE-2026-110634"]` in `1,531.20 ms` (`degraded: false`).
 
 ## 10. Reproducibility, Software Verification, and Threats to Validity
 
@@ -207,7 +209,7 @@ Resource usage over the run: `6m07.65s` wall clock, `4.60 GiB` (`4,820,968` KB) 
 - Qdrant server: `qdrant/qdrant:v1.20.2`.
 - Models: `BAAI/bge-m3` (`fp16`), `BAAI/bge-reranker-v2-m3` (`fp16`), `Qdrant/bm25`, `qwen3:8b` via Ollama (`127.0.0.1:11434`).
 - Determinism: dataset builder sorts records deterministically; `semtriage.ablation --load-runs` rejects any candidate with `published_us > query.published_us` and refuses mismatched event snapshots.
-- Software verification: `848` pytest tests pass under `uv run --group serve pytest` (`831` passed, `1` skipped under `uv run --isolated --group retrieval pytest`; `735` passed, `16` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
+- Software verification: `850` pytest tests pass under `uv run --group serve pytest` (`833` passed, `1` skipped under `uv run --isolated --group retrieval pytest`; `737` passed, `16` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
 
 ### Threats to Validity
 
@@ -219,4 +221,4 @@ Resource usage over the run: `6m07.65s` wall clock, `4.60 GiB` (`4,820,968` KB) 
 | Missing confidence intervals | Statistical | Small differences (`bm25` `0.778` vs `hybrid` `0.773` R@1 on `532` queries) may not be significant | Add paired bootstrap CIs on `532` and `4,014` query sets |
 | Single 3-month snapshot | External | NVD backlog, CNA phrasing, and GHSA cadence shift over time | Re-evaluate on a fresh window |
 | Batch ablation runtime vs online SLA | External | Phase 3 measured single-client chronological replay latency (`49.1 ms` p50 `hybrid`), while concurrent load and network latency remain unmeasured | Benchmark concurrent FastAPI throughput under realistic request mixes |
-| Unlabeled LLM diagnosis prose | Construct / Statistical | Phase 4 checks JSON schema validity, fail-closed citations, and latency (`100.0%` valid, `0.5%` degraded) over `200` test events (`0/0` CVE-sharing pairs), not human correctness of free-text `summary` or `recommended_actions` | Evaluate targeted CVE-sharing queries and spot-check diagnoses |
+| Unlabeled LLM diagnosis prose | Construct / Statistical | Phase 4 verifies JSON schema validity, fail-closed citations, and latency across `200` chronological test events (`100.0%` valid, `0.5%` degraded) and targeted CVE-overlap citation grounding across all `532` CVE-sharing test events (`483/483` = `100.0%` grounding CVE share, `0.0%` degraded), but does not measure human correctness of free-text `summary` or `recommended_actions` | Spot-check or human-label diagnosis summaries and remediation advice |
