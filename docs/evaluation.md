@@ -4,8 +4,8 @@
 
 This document records the evaluation protocol, data accounting, anti-leakage controls, full results, and threats to validity for `realtime-semantic-triage`.
 
-- **Scope:** One bounded offline snapshot (`2026-08-01` to `2026-10-31` UTC), one temporal CVE split, `BAAI/bge-m3` (fp16), `Qdrant/bm25` via `fastembed`, `BAAI/bge-reranker-v2-m3` (fp16), a local Qdrant `v1.20.2` server, and Phase 3 causal streaming dedup plus chronological Qdrant replay latency (`semtriage.replay`).
-- **Non-goals:** No human relevance annotations outside CVE/CWE/product metadata, and the offline single-client replay latency baseline is not a production SLA.
+- **Scope:** One bounded offline snapshot (`2026-08-01` to `2026-10-31` UTC), one temporal CVE split, `BAAI/bge-m3` (fp16), `Qdrant/bm25` via `fastembed`, `BAAI/bge-reranker-v2-m3` (fp16), a local Qdrant `v1.20.2` server, Phase 3 causal streaming dedup plus chronological Qdrant replay latency (`semtriage.replay`), and Phase 4 local Ollama `qwen3:8b` diagnosis evaluation (`semtriage.diagnose_eval`).
+- **Non-goals:** No human relevance annotations outside CVE/CWE/product metadata, no human grading of LLM prose diagnoses, and the offline single-client replay latency baseline is not a production SLA.
 
 ## 2. Data Sources and Dataset Construction
 
@@ -173,15 +173,41 @@ Resource measurements across the `200`-event replay runs:
 - **`hybrid`:** `45.57s` wall clock, `4.93 GiB` (`5,168,988` KB) max RSS, `2,316 MiB` (~`2.26 GiB`) peak VRAM.
 - **`hybrid+rerank` (`bge-reranker-v2-m3` fp16, depth `50`):** `2m04.24s` wall clock, `6.92 GiB` (`7,253,432` KB) max RSS, `5,253 MiB` (~`5.13 GiB`) peak VRAM.
 
-## 9. Reproducibility, Software Verification, and Threats to Validity
+## 9. Phase 4: Local LLM Diagnosis Evaluation
+
+### Protocol (`semtriage.diagnose_eval`)
+
+- **Collection and corpus:** `46,741` single-CVE events indexed via `upsert_events` (including the `IndexMeta` sentinel point and stored `payload["text"]` under `truncate:1000`) into a temporary Qdrant `v1.20.2` collection (`events_phase4`, deleted after evaluation).
+- **Retrieval & LLM stack:** `hybrid` (`BAAI/bge-m3` fp16 + `Qdrant/bm25`), opaque `[1]..[N]` prompt indices wrapping `<untrusted_query>` and `<untrusted_hit>` (capped at `600` chars), and local Ollama `qwen3:8b` (`127.0.0.1:11434`, `think=False`, `temperature=0`, `num_ctx=8192`, `num_predict=512`, `timeout=60s`, `keep_alive=10m`) on RTX 5070 12 GB (`sm_120`, PyTorch `2.15.0+cu132`, CUDA `13.2`).
+- **Query slice:** First `200` chronological `test` events ordered by `(published_us, event_id)` without pre-filtering `hits >= 1`, plus `--triage-check 20` retrieval-only calls alongside Ollama co-residency.
+
+### Outcomes and Latency (`N=200` Test Events)
+
+| Metric | Result | Notes |
+|---|---:|---|
+| Events / Ollama calls | `200` / `200` | `0` (`0.0%`) `no_hits` events |
+| JSON/schema valid | `200` (`100.0%`) | Strict Pydantic validation after `<think>`/fence stripping |
+| Degraded | `1` (`0.5%`) | Breakdown: `invalid_citation=1` (empty `citations: []`) |
+| Raw invalid citation events | `0` (`0.0%`) | `0` out-of-range or non-integer citation indices |
+| Post-filter invalid citations | `0` | All returned citation IDs verified against retrieved `hit_cve_ids_by_id` |
+| Grounding CVE share | `0/0` (`0.0%`) | First `200` chronological `test` events had `0` prior CVE-sharing hits |
+| Cold diagnose / total | `32,909.002 ms` / `32,938.382 ms` | Initial Ollama model load (`32.9 s`) |
+| Warm retrieve p50 / p95 | `32.837 ms` / `44.231 ms` | Excluding cold call |
+| Warm diagnose p50 / p95 | `1,553.075 ms` / `1,971.704 ms` | `1.55 s` / `1.97 s` |
+| Warm total p50 / p95 | `1,583.745 ms` / `2,008.615 ms` | `1.58 s` / `2.01 s` |
+| Retrieval-only p50 (`--triage-check 20`) | `52.012 ms` | Compares to `49.139 ms` Phase 3 baseline without Ollama |
+
+Resource usage over the run: `6m07.65s` wall clock, `4.60 GiB` (`4,820,968` KB) max RSS, and `9,173 MiB` (~`8.96 GiB`) peak VRAM (`nvidia-smi`), keeping `bge-m3` and `qwen3:8b` co-resident under the 12 GB budget while keeping retrieval-only latency at `52.0 ms`. Because only `532` of `13,882` test events (`3.8%`) repeat an earlier CVE, the deterministic chronological prefix of `200` test events had `0` eligible CVE-sharing pairs; the fail-closed check triggered once (`0.5%`) when the model emitted `citations: []`.
+
+## 10. Reproducibility, Software Verification, and Threats to Validity
 
 ### Reproducibility Checklist
 
 - Lockfile: `uv.lock` pinned (`Python >= 3.12`, `qdrant-client >= 1.20.0`, `fastembed >= 0.9.1`, `flagembedding >= 1.4.2`, `fastapi >= 0.115.0`, `uvicorn >= 0.34.0`; GPU replay measured with PyTorch `2.15.0+cu132`, CUDA `13.2`).
 - Qdrant server: `qdrant/qdrant:v1.20.2`.
-- Models: `BAAI/bge-m3` (`fp16`), `BAAI/bge-reranker-v2-m3` (`fp16`), `Qdrant/bm25`.
+- Models: `BAAI/bge-m3` (`fp16`), `BAAI/bge-reranker-v2-m3` (`fp16`), `Qdrant/bm25`, `qwen3:8b` via Ollama (`127.0.0.1:11434`).
 - Determinism: dataset builder sorts records deterministically; `semtriage.ablation --load-runs` rejects any candidate with `published_us > query.published_us` and refuses mismatched event snapshots.
-- Software verification: `819` pytest tests pass under `uv run --group serve pytest` (`806` passed, `1` skipped under `uv run --isolated --group retrieval pytest`; `710` passed, `16` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
+- Software verification: `848` pytest tests pass under `uv run --group serve pytest` (`831` passed, `1` skipped under `uv run --isolated --group retrieval pytest`; `735` passed, `16` skipped under core-only `uv run --isolated pytest`), plus `ruff check .` and `ruff format --check .` pass cleanly; unit and integration tests validate code behavior, not external benchmark validity.
 
 ### Threats to Validity
 
@@ -193,3 +219,4 @@ Resource measurements across the `200`-event replay runs:
 | Missing confidence intervals | Statistical | Small differences (`bm25` `0.778` vs `hybrid` `0.773` R@1 on `532` queries) may not be significant | Add paired bootstrap CIs on `532` and `4,014` query sets |
 | Single 3-month snapshot | External | NVD backlog, CNA phrasing, and GHSA cadence shift over time | Re-evaluate on a fresh window |
 | Batch ablation runtime vs online SLA | External | Phase 3 measured single-client chronological replay latency (`49.1 ms` p50 `hybrid`), while concurrent load and network latency remain unmeasured | Benchmark concurrent FastAPI throughput under realistic request mixes |
+| Unlabeled LLM diagnosis prose | Construct / Statistical | Phase 4 checks JSON schema validity, fail-closed citations, and latency (`100.0%` valid, `0.5%` degraded) over `200` test events (`0/0` CVE-sharing pairs), not human correctness of free-text `summary` or `recommended_actions` | Evaluate targeted CVE-sharing queries and spot-check diagnoses |
