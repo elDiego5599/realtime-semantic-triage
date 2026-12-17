@@ -11,6 +11,7 @@ from qdrant_client.models import (
     Distance,
     Modifier,
     PayloadSchemaType,
+    PointIdsList,
     PointStruct,
     SparseVector,
     SparseVectorParams,
@@ -290,6 +291,29 @@ def upsert_events(
         point_ids=point_ids,
         m3=m3,
         include_text=True,
+        wait=wait,
+    )
+    return point_ids
+
+
+def delete_events(
+    client: QdrantClient,
+    event_ids: Sequence[str],
+    *,
+    collection: str = "events",
+    wait: bool = True,
+) -> list[str]:
+    """Delete event points by event id and return their point ids in input order."""
+    if not event_ids:
+        return []
+    point_ids = [event_point_id(event_id) for event_id in event_ids]
+    if META_POINT_ID in point_ids:
+        raise ValueError("refusing to delete the metadata sentinel point")
+    if not client.collection_exists(collection):
+        raise ValueError(f"collection {collection!r} does not exist")
+    client.delete(
+        collection_name=collection,
+        points_selector=PointIdsList(points=point_ids),
         wait=wait,
     )
     return point_ids

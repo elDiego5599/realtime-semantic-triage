@@ -118,3 +118,10 @@ class BgeM3Embedder:
             return_colbert_vecs=False,
         )
         return [lexical_weights_to_sparse(weights) for weights in encoded["lexical_weights"]]
+
+
+def resolve_embedder(name: str, *, use_fp16: bool = True) -> Embedder:
+    """Instantiate the embedder named in collection metadata."""
+    if name.startswith("hashing-"):
+        return HashingEmbedder(dim=int(name.removeprefix("hashing-")))
+    return BgeM3Embedder(name, use_fp16=use_fp16)

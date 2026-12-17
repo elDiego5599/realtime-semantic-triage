@@ -13,6 +13,7 @@ from semtriage.index import (  # noqa: E402
     META_POINT_ID,
     IndexMeta,
     build_index,
+    delete_events,
     ensure_collection,
     event_point_id,
     published_us,
@@ -276,3 +277,32 @@ def test_upsert_events_handles_empty_and_validates_inputs() -> None:
             meta=meta,
             m3=[([1], [1.0])],
         )
+
+
+def test_delete_events_removes_existing_points_and_preserves_sentinel() -> None:
+    client = QdrantClient(":memory:")
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    events = make_events()
+    upsert_events(client, events, make_dense(len(events)), ["a", "b", "c"], fake_sparse, meta=meta)
+    assert client.count("events", exact=True).count == 4
+
+    deleted = delete_events(client, [events[0].event_id, "nvd:CVE-9999-0000"], wait=True)
+    assert deleted == [event_point_id(events[0].event_id), event_point_id("nvd:CVE-9999-0000")]
+    assert client.count("events", exact=True).count == 3
+    assert client.retrieve("events", ids=[event_point_id(events[0].event_id)]) == []
+    assert client.retrieve("events", ids=[event_point_id(events[1].event_id)]) != []
+    assert client.retrieve("events", ids=[META_POINT_ID]) != []
+
+
+def test_delete_events_empty_missing_collection_and_sentinel_guard() -> None:
+    client = QdrantClient(":memory:")
+    assert delete_events(client, [], collection="missing") == []
+
+    with pytest.raises(ValueError):
+        delete_events(client, ["nvd:CVE-2024-1"], collection="missing")
+
+    meta = IndexMeta(embedder="hashing-4", dense_dim=4, text_mode="truncate:1000")
+    ensure_collection(client, meta)
+    with pytest.raises(ValueError):
+        delete_events(client, ["__meta__"])
+    assert client.retrieve("events", ids=[META_POINT_ID]) != []
