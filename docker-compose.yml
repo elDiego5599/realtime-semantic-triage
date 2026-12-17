@@ -1,0 +1,25 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_demo_data:/qdrant/storage
+
+  api:
+    build: .
+    depends_on:
+      - qdrant
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      SEMTRIAGE_COLLECTION: events
+      SEMTRIAGE_API_KEY: ${SEMTRIAGE_API_KEY:-demo-local-key}
+      OLLAMA_URL: ${OLLAMA_URL:-}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
+
+volumes:
+  qdrant_demo_data:
